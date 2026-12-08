@@ -1,4 +1,5 @@
 import json
+import logging
 from types import SimpleNamespace
 
 import httpx
@@ -45,9 +46,13 @@ def traces(monkeypatch):
 
     monkeypatch.setattr(brave_module, "record_trace", fake_record_trace)
     monkeypatch.setenv("BRAVE_API_KEY", "server-key")
+    monkeypatch.delenv("BRAVE_API_KEY_2", raising=False)
     monkeypatch.delenv("BRAVE_BASE_URL", raising=False)
     # Unpaced, and fresh per test so a 429 in one test cannot delay the next.
     monkeypatch.setattr(brave_module, "pacer", brave_module.Pacer(0))
+    # Fresh per test so a key refused in one test is not skipped in the next.
+    monkeypatch.setattr(brave_module, "key_cooldown", brave_module.KeyCooldown())
+    monkeypatch.setattr(brave_module, "KEY_COOLDOWN_S", 300.0)
     return recorded
 
 
@@ -314,3 +319,243 @@ async def test_429_uses_ratelimit_reset_when_no_retry_after(traces, monkeypatch)
     assert response.status_code == 200
     assert delays == ["1"]
     assert blocked == [1.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [401, 402, 403, 429])
+async def test_falls_back_to_second_key(traces, monkeypatch, refused):
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    monkeypatch.setattr(brave_module, "compute_delay", lambda attempt, retry_after: 0)
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["x-subscription-token"])
+        if request.headers["x-subscription-token"] == "server-key":
+            return httpx.Response(refused, json={"error": {"code": "QUOTA_LIMITED"}})
+        return httpx.Response(200, json={"ok": True})
+
+    async with _client(handler) as client:
+        response = await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    assert response.status_code == 200
+    # Straight to the second key: no retries spent on the refused one.
+    assert tokens == ["server-key", "fallback-key"]
+    (trace,) = traces
+    assert trace["status_code"] == 200
+    assert trace["request_payload"]["key"] == "BRAVE_API_KEY_2"
+    assert "fallback-key" not in json.dumps(trace["request_payload"])
+
+
+@pytest.mark.asyncio
+async def test_first_key_used_when_it_works(traces, monkeypatch):
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["x-subscription-token"])
+        return httpx.Response(200, json={})
+
+    async with _client(handler) as client:
+        await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    assert tokens == ["server-key"]
+    assert "key" not in traces[0]["request_payload"]
+
+
+@pytest.mark.asyncio
+async def test_transient_error_retries_same_key(traces, monkeypatch):
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    monkeypatch.setattr(brave_module, "compute_delay", lambda attempt, retry_after: 0)
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["x-subscription-token"])
+        return httpx.Response(503 if len(tokens) == 1 else 200, json={})
+
+    async with _client(handler) as client:
+        response = await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    assert response.status_code == 200
+    assert tokens == ["server-key", "server-key"]
+
+
+@pytest.mark.asyncio
+async def test_both_keys_refused_returns_last_error(traces, monkeypatch):
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    monkeypatch.setattr(brave_module, "MAX_RETRIES", 0)
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["x-subscription-token"])
+        return httpx.Response(402 if len(tokens) == 1 else 401, json={})
+
+    async with _client(handler) as client:
+        response = await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    assert response.status_code == 401
+    assert tokens == ["server-key", "fallback-key"]
+
+
+@pytest.mark.asyncio
+async def test_second_key_alone_is_used(traces, monkeypatch):
+    monkeypatch.delenv("BRAVE_API_KEY")
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["x-subscription-token"])
+        return httpx.Response(200, json={})
+
+    async with _client(handler) as client:
+        response = await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    assert response.status_code == 200
+    assert tokens == ["fallback-key"]
+
+
+@pytest.mark.asyncio
+async def test_failover_429_does_not_block_shared_pacer(traces, monkeypatch):
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    blocked: list[float] = []
+    monkeypatch.setattr(brave_module.pacer, "block", blocked.append)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers["x-subscription-token"] == "server-key":
+            return httpx.Response(429, json={}, headers={"Retry-After": "5"})
+        return httpx.Response(200, json={})
+
+    async with _client(handler) as client:
+        response = await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    assert response.status_code == 200
+    assert blocked == []
+
+
+@pytest.mark.asyncio
+async def test_429_on_both_keys_blocks_pacer_and_retries_second(traces, monkeypatch):
+    """Both keys on one subscription: the second key's 429 is a real rate limit."""
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    monkeypatch.setattr(brave_module, "compute_delay", lambda attempt, retry_after: 0)
+    blocked: list[float] = []
+    monkeypatch.setattr(brave_module.pacer, "block", blocked.append)
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["x-subscription-token"])
+        if len(tokens) < 3:
+            return httpx.Response(429, json={}, headers={"Retry-After": "5"})
+        return httpx.Response(200, json={})
+
+    async with _client(handler) as client:
+        response = await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    assert response.status_code == 200
+    # Failover off the first key, then backpressure and a retry on the second.
+    assert tokens == ["server-key", "fallback-key", "fallback-key"]
+    assert blocked == [5.0]
+
+
+@pytest.mark.asyncio
+async def test_refused_key_skipped_until_cooldown_passes(traces, monkeypatch, caplog):
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    now = [1000.0]
+    monkeypatch.setattr(brave_module, "key_cooldown", brave_module.KeyCooldown(clock=lambda: now[0]))
+    caplog.set_level(logging.WARNING, logger=brave_module.PACKAGE_NAME)
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["x-subscription-token"])
+        if request.headers["x-subscription-token"] == "server-key":
+            return httpx.Response(402, json={})
+        return httpx.Response(200, json={})
+
+    async with _client(handler) as client:
+        for _ in range(3):
+            await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+        now[0] += 301
+        await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    # Tried once, skipped while cooling down, probed again once the cooldown has passed.
+    assert tokens == ["server-key", "fallback-key", "fallback-key", "fallback-key", "server-key", "fallback-key"]
+    assert "skipped" not in traces[0]["request_payload"]
+    assert traces[1]["request_payload"]["skipped"] == ["BRAVE_API_KEY"]
+    assert traces[1]["request_payload"]["key"] == "BRAVE_API_KEY_2"
+    assert "skipped" not in traces[3]["request_payload"]
+    assert "server-key" not in json.dumps([t["request_payload"] for t in traces])
+    # One warning per refusal, none for the searches that skipped the key.
+    refusals = [record.getMessage() for record in caplog.records if "refused" in record.getMessage()]
+    assert len(refusals) == 2
+    assert "BRAVE_API_KEY skipped for 300s" in refusals[0]
+
+
+@pytest.mark.asyncio
+async def test_all_keys_in_cooldown_are_all_tried(traces, monkeypatch):
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    brave_module.key_cooldown.refuse(0, 300)
+    brave_module.key_cooldown.refuse(1, 300)
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["x-subscription-token"])
+        return httpx.Response(200, json={})
+
+    async with _client(handler) as client:
+        response = await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    assert response.status_code == 200
+    assert tokens == ["server-key"]
+    assert "skipped" not in traces[0]["request_payload"]
+
+
+@pytest.mark.asyncio
+async def test_cooldown_disabled_never_skips(traces, monkeypatch):
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    monkeypatch.setattr(brave_module, "KEY_COOLDOWN_S", 0.0)
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["x-subscription-token"])
+        if request.headers["x-subscription-token"] == "server-key":
+            return httpx.Response(402, json={})
+        return httpx.Response(200, json={})
+
+    async with _client(handler) as client:
+        for _ in range(2):
+            await brave_module.brave_proxy("web/search", _build_request(client, "q=x"))
+
+    assert tokens == ["server-key", "fallback-key", "server-key", "fallback-key"]
+    assert brave_module.key_cooldown.refused() == []
+
+
+@pytest.mark.parametrize(
+    ("status_code", "headers", "expected"),
+    [
+        (402, {}, 300.0),
+        # A 429 that says nothing about which window.
+        (429, {}, 300.0),
+        # The month's quota is spent.
+        (429, {"X-RateLimit-Limit": "1, 2000", "X-RateLimit-Remaining": "0, 0", "X-RateLimit-Reset": "1, 1419704"}, 300.0),
+        # Only the per-second window: back once it resets.
+        (429, {"X-RateLimit-Limit": "1, 2000", "X-RateLimit-Remaining": "0, 1500", "X-RateLimit-Reset": "1, 1419704"}, 1.0),
+        (429, {"X-RateLimit-Limit": "1, 2000", "X-RateLimit-Remaining": "0, 1500", "Retry-After": "2"}, 2.0),
+        # A plan with no monthly quota reports a monthly limit of 0.
+        (429, {"X-RateLimit-Limit": "50, 0", "X-RateLimit-Remaining": "0, 0"}, 1.0),
+        # Unparseable headers: treated as unknown.
+        (429, {"X-RateLimit-Limit": "50", "X-RateLimit-Remaining": "0, 1500"}, 300.0),
+    ],
+)
+def test_cooldown_for(traces, status_code, headers, expected):
+    assert brave_module._cooldown_for(httpx.Response(status_code, headers=headers)) == expected
+
+
+def test_cooldown_for_is_zero_when_disabled(traces, monkeypatch):
+    monkeypatch.setattr(brave_module, "KEY_COOLDOWN_S", 0.0)
+    assert brave_module._cooldown_for(httpx.Response(402)) == 0.0
+    assert brave_module._cooldown_for(httpx.Response(429, headers={"Retry-After": "2"})) == 0.0
+
+
+def test_brave_status_lists_cooling_keys(traces, monkeypatch):
+    assert brave_module.brave_status() == {"configured": True, "keys": 1, "cooldown": []}
+    monkeypatch.setenv("BRAVE_API_KEY_2", "fallback-key")
+    brave_module.key_cooldown.refuse(0, 300)
+    assert brave_module.brave_status() == {"configured": True, "keys": 2, "cooldown": ["BRAVE_API_KEY"]}

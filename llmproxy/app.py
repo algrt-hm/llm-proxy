@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
 from .anthropic_limits import RPM_TYPE, TPM_TYPE, get_or_fetch_anthropic_limits
-from .brave import brave_api_key
+from .brave import brave_status
 from .brave import router as brave_router
 from .errors import error_response
 from .db import (
@@ -116,7 +116,7 @@ async def provider_status(request: Request) -> dict:
         "source": "admin_api" if live_count else "static_table",
         "models": live_count,
     }
-    response["brave"] = {"configured": brave_api_key() is not None}
+    response["brave"] = brave_status()
     response["rest"] = rest_status()
     if trace_stats.trace_failures or trace_stats.cache_hit_failures:
         response["trace_errors"] = {

@@ -47,7 +47,7 @@ Each provider needs an API key. Base URLs have built-in defaults and can be over
 - DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL
 
 The pass-throughs are not LLM providers and have their own variables (see their sections below):
-- BRAVE_API_KEY / BRAVE_BASE_URL / BRAVE_TIMEOUT_S / BRAVE_RPS (Brave Search)
+- BRAVE_API_KEY / BRAVE_API_KEY_2 / BRAVE_KEY_COOLDOWN_S / BRAVE_BASE_URL / BRAVE_TIMEOUT_S / BRAVE_RPS (Brave Search)
 - LLM_PROXY_REST_UPSTREAMS plus `<NAME>_BASE_URL` etc. per upstream (generic REST pass-through)
 
 Gemini requests are sent via the official `google-genai` Python SDK rather than OpenAI-compatible HTTP calls.
@@ -178,7 +178,7 @@ this. `GET /status` reports which is in effect:
 
 `GET` and `POST /brave/res/v1/{path}` forward to the [Brave Search API](https://api-dashboard.search.brave.com/api-reference)
 (`https://api.search.brave.com/res/v1/{path}`, override with `BRAVE_BASE_URL`),
-adding `X-Subscription-Token` from `BRAVE_API_KEY`. It mirrors Brave's own URL
+adding `X-Subscription-Token` from `BRAVE_API_KEY` (or its fallback, below). It mirrors Brave's own URL
 layout, so a client changes only its base URL to `http://<proxy>/brave/res/v1`
 and sends no key. Every path, query parameter and POST body is passed through unchanged, e.g.:
 
@@ -188,8 +188,24 @@ curl "http://localhost:6969/brave/res/v1/llm/context?q=how+deep+is+the+mediterra
 
 - Brave is not an LLM provider, so it is not in the provider list, not
   validated at startup, and not required by the missing-key preflight.
-  `GET /status` reports `"brave": {"configured": true|false}`.
-- Without `BRAVE_API_KEY`, the route returns `503`. A path that isn't a plain
+  `GET /status` reports `"brave": {"configured": true|false, "keys": N,
+  "cooldown": [...]}`, the last naming the keys currently being skipped (below).
+- `BRAVE_API_KEY_2` is an optional fallback key, normally on a second Brave
+  subscription. `BRAVE_API_KEY` is preferred; if Brave refuses it with `401`,
+  `402`, `403` or `429` (bad key, credits or quota spent, rate limited), the
+  same request goes straight to the second key without retrying the first.
+  Other errors (`5xx`, connection failures) are retried on the same key. A
+  request sent with the second key has `"key": "BRAVE_API_KEY_2"` in its trace
+  payload.
+- A refused key is then skipped for `BRAVE_KEY_COOLDOWN_S` seconds (default
+  `300`; `0` disables the skip) rather than costing every search a wasted round
+  trip and a warning for as long as it stays dead, and is tried again after
+  that, so a key that comes back (credits added, the month's quota reset) is
+  picked up within that time. A `429` for the per-second window alone (Brave's
+  `X-RateLimit-Remaining` shows the month's quota unspent) skips the key only
+  until that window resets. When every key is cooling down they are all tried.
+  A trace whose request passed over a key lists it under `"skipped"`.
+- Without either key, the route returns `503`. A path that isn't a plain
   lowercase `a/b` path of at most 128 characters (e.g. one containing `..`) returns
   `400` and is never forwarded; it is traced with model `invalid-path`.
 - Only `Accept`, `Api-Version`, `Cache-Control`, `Content-Type`, `User-Agent` and
@@ -200,12 +216,17 @@ curl "http://localhost:6969/brave/res/v1/llm/context?q=how+deep+is+the+mediterra
   delivered in one piece.
 - Each call is recorded in `traces` with provider `brave` and model set to the
   endpoint path (`llm/context`); the request payload is `{"path", "params"}`
-  (plus `"method"` and `"body"` for POST) and never contains the key.
+  (plus `"method"` and `"body"` for POST, and `"key"` / `"skipped"` naming the
+  key variables used or passed over) and never contains a key.
 - Each upstream attempt times out after `BRAVE_TIMEOUT_S` seconds (default 30),
   not the proxy-wide `LLM_PROXY_TIMEOUT_S`.
 - Retries follow the same rules as the LLM providers (below). Calls are also
   paced at `BRAVE_RPS` per second (default 1, the free plan; `0` disables
-  pacing), and a `429` holds queued searches until Brave's window resets
+  pacing), shared by both keys. Brave's limits are per subscription and shared
+  by every key on it, so one pacer is exact when both keys are on one
+  subscription and merely cautious when they are not (with failover, nearly all
+  traffic goes through one key at a time anyway); set `BRAVE_RPS` to the slower
+  plan's rate. A `429` holds queued searches until Brave's window resets
   (`Retry-After`, else the per-second part of `X-RateLimit-Reset`).
 - Responses are **never** served from the response cache: that cache has no TTL,
   and search results should change over time.
@@ -352,7 +373,7 @@ Clients that probe for Ollama or llama.cpp endpoints (e.g. Open WebUI) will also
 The proxy runs as a systemd **user** service (no root required), configured for the Postgres backend on port `6969`:
 
 - Unit file: `~/.config/systemd/user/llm-proxy.service`
-- Environment file: `~/.config/llm-proxy/env` (mode `600`; provider API keys plus `LLM_PROXY_DB_URL`, `LLM_PROXY_PORT`, `LLM_PROXY_RUN_ALT_POSTGRES`, and, for the pass-throughs, `BRAVE_API_KEY` and `LLM_PROXY_REST_UPSTREAMS` with each upstream's `<NAME>_*` settings; restart the service after editing it)
+- Environment file: `~/.config/llm-proxy/env` (mode `600`; provider API keys plus `LLM_PROXY_DB_URL`, `LLM_PROXY_PORT`, `LLM_PROXY_RUN_ALT_POSTGRES`, and, for the pass-throughs, `BRAVE_API_KEY` (and optionally `BRAVE_API_KEY_2` and `BRAVE_RPS`) and `LLM_PROXY_REST_UPSTREAMS` with each upstream's `<NAME>_*` settings; restart the service after editing it)
 - Lingering is enabled (`loginctl enable-linger`), so the service starts at boot without a login
 
 The unit file (adjust the two absolute paths to your checkout and your `uv`):
@@ -383,6 +404,8 @@ LLM_PROXY_DB_URL=postgresql+asyncpg://postgres@dbhost/llm-proxy
 OPENAI_API_KEY=sk-...
 ANTHROPIC_API_KEY=sk-ant-...
 BRAVE_API_KEY=...
+BRAVE_API_KEY_2=...
+BRAVE_RPS=50
 LLM_PROXY_REST_UPSTREAMS=tfl
 TFL_BASE_URL=https://api.tfl.gov.uk
 TFL_API_KEY=...
