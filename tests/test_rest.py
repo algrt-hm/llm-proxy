@@ -123,6 +123,8 @@ async def test_forwards_path_and_injects_query_key(traces):
         "headers": {"accept": "application/json"},
     }
     assert "server-key" not in json.dumps(trace["request_payload"])
+    # Counted from path + query (two words with conftest's whitespace tokenizer) and the body.
+    assert (trace["tok_in"], trace["tok_out"]) == (2, 1)
 
 
 @pytest.mark.asyncio
@@ -297,6 +299,9 @@ async def test_cache_hit_within_ttl_and_expiry(db):
         async with db() as session:
             hits = (await session.execute(select(CacheHit))).scalars().all()
             assert [(hit.provider, hit.model, hit.cache_type) for hit in hits] == [("tfl", "StopPoint/1", "response")]
+            # Token counts land in their columns (a hit is not a new trace).
+            counts = (await session.execute(select(Trace.tok_in, Trace.tok_out).order_by(Trace.id))).all()
+            assert counts == [(1, 2), (1, 2)]
             # Age every trace past the 60s TTL.
             await session.execute(update(Trace).values(created_at=datetime.now(timezone.utc) - timedelta(seconds=120)))
             await session.commit()

@@ -115,6 +115,7 @@ make run
 | `LLM_PROXY_LOG_LEVEL` | `INFO` | The proxy's own log level (`DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`): which providers and REST upstreams are configured, retries, rate-limit waits. Written to stderr with uvicorn's timestamped format; uvicorn's own lines stay at `INFO` |
 | `LLM_PROXY_DEFAULT_PROVIDER` | `openai` | Provider used when model has no prefix |
 | `LLM_PROXY_DEFAULT_MODEL` | `deepseek/deepseek-v4-pro` | Model (with optional provider prefix) used when `model` field is omitted or empty |
+| `OPENAI_PROMPT_CACHE_MODE` | — | `explicit` or `implicit`: added as `prompt_cache_options.mode` to OpenAI chat requests for GPT-5.6 and later that don't set it (older models reject the field). OpenAI's default, `implicit`, writes every prompt of 1,024+ tokens to its cache at 1.25× the input rate; `explicit` writes only up to breakpoints the client marks, so a client that marks none pays no cache-write charge. Set `explicit` when traffic rarely repeats a long prompt within 30 minutes. Unset: requests go as sent. |
 | `LLM_PROXY_TIMEOUT_S` | `900` | HTTP request timeout (seconds) |
 | `LLM_PROXY_DB_URL` | `sqlite+aiosqlite:///./llmproxy.db` | SQLAlchemy database URL (SQLite 3.35+ and Postgres supported, e.g. `postgresql+asyncpg://user:pass@localhost/llmproxy`) |
 | `LLM_PROXY_RUN_ALT_POSTGRES` | off | Run the strict startup check (valid `LLM_PROXY_DB_URL` and every provider key set; see Getting started). Set by `make run` |
@@ -497,6 +498,13 @@ pm2 save
 
 Pages: Dashboard (`/`), Traces (`/traces` — split-pane with inline detail), Latency (`/latency` — one scatter plot per provider/model, or per endpoint for a REST upstream (its paths are grouped by first segment, so every TfL `Journey/...` request is one plot): a dot per request over time, with lines at the 50th, 75th, 90th, 95th and 99th percentiles, computed in Postgres; log or linear scale, click a dot to open its trace), Cache Hits (`/cache-hits` — split-pane with inline detail).
 
+The dashboard's By Provider / Model table has one row per provider and requested model (Model (in)), with Model (out) the model the responses most often report (e.g. `gpt-5-nano` → `gpt-5-nano-2025-08-07`); a REST upstream is a single row. Its Est. Cost column, and the cost-by-provider chart, are in USD and come from one of:
+
+- **As charged:** the cost OpenRouter and Perplexity report in each response (`usage.cost`). A row is marked partial when some of its successful calls didn't report one.
+- **Estimated:** token counts × per-token prices from [models.dev](https://models.dev/api.json?type=all), with cache reads and writes at their own rates and no long-context tiers. The viewer fetches the price list server-side (5 s timeout), keeps it for 24 h, and on failure keeps the previous copy and waits 5 minutes before retrying; with no copy at all, these costs show `—`. So the `llm-proxy-web` process needs outbound access to models.dev. Models models.dev doesn't price are filled in from `LOCAL_PRICES` in `web/src/lib/pricing.ts`.
+- **Per call:** Brave, at its plan price per successful call (search, including `llm/context`, $0.005); the monthly free credit isn't deducted.
+- **Free:** the REST upstreams in `FREE_REST_UPSTREAMS` (`web/src/lib/pricing.ts`) show $0; any other REST upstream shows `—`.
+
 ## Database & observability
 
 Every request and response is recorded in full in the `traces` table. Database access goes through SQLAlchemy, so the backend can be SQLite (the default) or Postgres; set it with `LLM_PROXY_DB_URL`.
@@ -504,6 +512,8 @@ Every request and response is recorded in full in the `traces` table. Database a
 - `make stats-sqlite` (per-model trace counts, token usage, cache hit rates)
 - `make stats-postgres` (same stats from `LLM_PROXY_DATABASE_URL`)
 - `make stats-postgres` requires `LLM_PROXY_DATABASE_URL` to be set and `psql` installed/on `PATH`
+
+Token counts for LLM traces come from the `usage` object in the response. Brave and REST upstream responses carry no usage, so the proxy counts them itself with tiktoken (`o200k_base`, the GPT-4o/GPT-5 encoding; read it as an estimate of context size for other model families) and stores the results in the `tok_in` and `tok_out` columns. Tokens in are counted from the path, query string and body. Tokens out are counted from the response as the trace stores it (JSON re-serialised compactly, which is also what the REST cache serves). The vocabulary is downloaded on first use and loaded in the background at startup; until it has loaded, or if it can't be, the counts stay empty and requests are unaffected (to avoid the download in production, put the vocabulary file in a directory and point `TIKTOKEN_CACHE_DIR` at it). Traces recorded before this was added can be counted with `uv run python scripts/backfill_pass_through_tokens.py` (it uses `LLM_PROXY_DB_URL`, adds the columns if needed, and only touches rows that have no counts). The trace viewer's stats read these columns, so restart the proxy (which adds them) or run the backfill before redeploying the viewer.
 
 ## File map
 ```
@@ -517,17 +527,22 @@ Every request and response is recorded in full in the `traces` table. Database a
 ├─ README.md                # Usage + env configuration
 ├─ uv.lock                  # Resolved dependency lockfile (gitignored, local only)
 ├─ scripts/
+│  ├─ backfill_pass_through_tokens.py # tiktoken counts for Brave/REST traces recorded before they were counted
 │  ├─ ping_providers.py     # Smoke tests against local proxy
+│  ├─ stats_postgres.sql    # Traces-by-provider/model query for `make stats-postgres`
 │  ├─ stop.sh               # Kill running llm-proxy instance by port
 │  └─ validate_keys.py      # API key validation (free, no credits)
 ├─ tests/
 │  ├─ __init__.py
+│  ├─ conftest.py           # Stands a whitespace tokenizer in for tiktoken, so tests stay offline
 │  ├─ test_anthropic_limits.py # Live Anthropic rate limits: Admin API parsing, pagination, key fallback, caching
 │  ├─ test_brave.py         # Brave pass-through: forwarding, validation, tracing, retries, pacing, timeouts
 │  ├─ test_gemini.py        # Gemini config builder tests (thinking/reasoning)
 │  ├─ test_ratelimit.py     # Rate limiter tests (RPM/TPM, per-model limits, prefix matching, eviction, retry integration)
 │  ├─ test_retry.py         # Retry delay parsing tests (Retry-After + Gemini SDK retry hints)
+│  ├─ test_tokens.py        # Pass-through token counting: request/response text, degradation
 │  ├─ test_response_cache.py # Response cache, idempotency cross-endpoint rejection, empty input validation, degenerate response rejection tests
+│  ├─ test_openai_prompt_cache.py # OPENAI_PROMPT_CACHE_MODE: GPT-5.6+ gate, injection rules, body sent upstream
 │  ├─ test_rest.py          # Generic REST pass-through: forwarding, key injection, TTL cache, retries by method, status
 │  ├─ test_payload_passthrough.py  # Schema extra-field passthrough + URL builder tests
 │  └─ test_main_preflight.py # Preflight checks: --require-db-url, DB URL validation, missing API keys
@@ -548,6 +563,7 @@ Every request and response is recorded in full in the `traces` table. Database a
 │  ├─ rest.py               # Generic REST pass-through (/rest/{name}/{path}) with opt-in TTL cache
 │  ├─ retry.py              # Retry config, Retry-After parsing, Gemini retry-hint parsing, backoff delay
 │  ├─ schemas.py            # Pydantic request models (ChatCompletionRequest, EmbeddingRequest; model optional, extra=allow)
+│  ├─ tokens.py             # tiktoken counts for the pass-throughs (traces.tok_in / tok_out)
 │  ├─ tracing.py            # Trace persistence (asyncio.shield), cache-hit logging, idempotency + response-cache + REST TTL-cache lookup
 │  ├─ utility.py            # Logging helpers (validation result formatting)
 │  └─ validation.py         # Concurrent provider key validation + in-memory caching

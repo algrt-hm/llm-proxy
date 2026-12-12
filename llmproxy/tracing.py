@@ -88,6 +88,8 @@ async def record_trace(
     response_payload: object | None,
     error: str | None = None,
     idempotency_key: str | None = None,
+    tok_in: int | None = None,
+    tok_out: int | None = None,
 ) -> None:
     """Record a trace of the API request and response.
 
@@ -101,6 +103,8 @@ async def record_trace(
         response_payload: API response payload (stored as JSON)
         error: error message if the request failed
         idempotency_key: client-supplied idempotency key
+        tok_in: request tokens, for traces whose response has no usage (pass-throughs)
+        tok_out: response tokens, likewise
     """
 
     # Generate key
@@ -122,6 +126,8 @@ async def record_trace(
         error=error,
         idempotency_key=idempotency_key,
         cache_key=cache_key,
+        tok_in=tok_in,
+        tok_out=tok_out,
     )
 
     # Store trace (shielded so client disconnects don't cancel the DB write)

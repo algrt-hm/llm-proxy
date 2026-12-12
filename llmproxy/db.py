@@ -37,6 +37,11 @@ class Trace(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(256), nullable=True, index=True)
     cache_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # tiktoken counts for the pass-throughs (Brave, REST upstreams), whose
+    # responses carry no usage. LLM traces leave these null and keep theirs in
+    # response_json's usage object.
+    tok_in: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tok_out: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class CacheHit(Base):
@@ -72,6 +77,9 @@ async def init_db() -> None:
         if "cache_key" not in trace_columns:
             await conn.execute(text("ALTER TABLE traces ADD COLUMN cache_key VARCHAR(64)"))
         await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_traces_cache_key ON traces (cache_key)"))
+        for column in ("tok_in", "tok_out"):
+            if column not in trace_columns:
+                await conn.execute(text(f"ALTER TABLE traces ADD COLUMN {column} INTEGER"))
 
 
 async def test_db_connectivity() -> None:

@@ -1,6 +1,23 @@
 import type { ProviderModelStat } from "@/lib/types";
-import { formatLatency, formatTokens, successRate } from "@/lib/utils";
+import {
+  formatCost,
+  formatLatency,
+  formatTokens,
+  successRate,
+} from "@/lib/utils";
+import { PROVIDER_COLORS } from "@/lib/constants";
 import ProviderBadge from "./ProviderBadge";
+
+const NONE = <span className="text-zinc-400">—</span>;
+
+// Tooltip for an Est. Cost cell, by where the figure came from.
+const COST_NOTES: Record<NonNullable<ProviderModelStat["cost_source"]>, string> = {
+  reported: "As charged (usage.cost)",
+  partial: "As charged, for the calls that reported a cost; the rest are not included",
+  estimated: "Estimated from models.dev rates",
+  per_call: "Brave plan price per successful call",
+  free: "Free API",
+};
 
 interface StatsTableProps {
   stats: ProviderModelStat[];
@@ -19,7 +36,8 @@ export default function StatsTable({ stats }: StatsTableProps) {
         <thead>
           <tr className="border-b text-left text-zinc-500">
             <th className="py-2 pr-3 font-medium">Provider</th>
-            <th className="py-2 pr-3 font-medium">Model</th>
+            <th className="py-2 pr-3 font-medium">Model (out)</th>
+            <th className="py-2 pr-3 font-medium">Model (in)</th>
             <th className="py-2 pr-3 font-medium text-right">Traces</th>
             <th className="py-2 pr-3 font-medium text-right">Avg Latency</th>
             <th className="py-2 pr-3 font-medium text-right">Success</th>
@@ -27,37 +45,81 @@ export default function StatsTable({ stats }: StatsTableProps) {
             <th className="py-2 pr-3 font-medium text-right">Tok Out</th>
             <th className="py-2 pr-3 font-medium text-right">Tok Total</th>
             <th className="py-2 pr-3 font-medium text-right">Tok Think</th>
+            <th
+              className="py-2 pr-3 font-medium text-right"
+              title="Prompt tokens read from the provider's cache (cached_tokens)"
+            >
+              Cached (in)
+            </th>
+            <th
+              className="py-2 pr-3 font-medium text-right"
+              title="Prompt tokens written to the provider's cache (cache_write_tokens)"
+            >
+              Cached (out)
+            </th>
+            <th
+              className="py-2 pr-3 font-medium text-right"
+              title="USD. OpenRouter, Perplexity: as charged. Brave: plan price per call. Free REST APIs: $0. Others: token counts × models.dev base rates (no long-context tiers)"
+            >
+              Est. Cost
+            </th>
           </tr>
         </thead>
         <tbody>
-          {stats.map((s) => (
-            <tr
-              key={`${s.provider}-${s.model}`}
-              className="border-b border-zinc-100"
-            >
-              <td className="py-2 pr-3">
-                <ProviderBadge provider={s.provider} />
-              </td>
-              <td className="py-2 pr-3 font-mono text-xs">{s.model}</td>
-              <td className="py-2 pr-3 text-right">{s.traces}</td>
-              <td className="py-2 pr-3 text-right">
-                {formatLatency(s.avg_ms)}
-              </td>
-              <td className="py-2 pr-3 text-right">
-                {successRate(s.ok, s.traces)}
-              </td>
-              <td className="py-2 pr-3 text-right">{formatTokens(s.tok_in)}</td>
-              <td className="py-2 pr-3 text-right">
-                {formatTokens(s.tok_out)}
-              </td>
-              <td className="py-2 pr-3 text-right">
-                {formatTokens(s.tok_total)}
-              </td>
-              <td className="py-2 pr-3 text-right">
-                {formatTokens(s.tok_think)}
-              </td>
-            </tr>
-          ))}
+          {stats.map((s) => {
+            // Brave and the REST upstreams: tiktoken counts in and out, but
+            // no thinking or prompt cache to report.
+            const passThrough = !(s.provider in PROVIDER_COLORS);
+            return (
+              <tr
+                key={`${s.provider}-${s.model}-${s.model_out}`}
+                className="border-b border-zinc-100"
+              >
+                <td className="py-2 pr-3">
+                  <ProviderBadge provider={s.provider} />
+                </td>
+                <td className="py-2 pr-3 font-mono text-xs">
+                  {s.model_out ?? NONE}
+                </td>
+                <td className="py-2 pr-3 font-mono text-xs">
+                  {s.model ?? NONE}
+                </td>
+                <td className="py-2 pr-3 text-right">{s.traces}</td>
+                <td className="py-2 pr-3 text-right">
+                  {formatLatency(s.avg_ms)}
+                </td>
+                <td className="py-2 pr-3 text-right">
+                  {successRate(s.ok, s.traces)}
+                </td>
+                <td className="py-2 pr-3 text-right">
+                  {formatTokens(s.tok_in)}
+                </td>
+                <td className="py-2 pr-3 text-right">
+                  {formatTokens(s.tok_out)}
+                </td>
+                <td className="py-2 pr-3 text-right">
+                  {formatTokens(s.tok_total)}
+                </td>
+                <td className="py-2 pr-3 text-right">
+                  {passThrough ? NONE : formatTokens(s.tok_think)}
+                </td>
+                <td className="py-2 pr-3 text-right">
+                  {passThrough ? NONE : formatTokens(s.tok_cached_in)}
+                </td>
+                <td className="py-2 pr-3 text-right">
+                  {passThrough ? NONE : formatTokens(s.tok_cached_out)}
+                </td>
+                <td
+                  className="py-2 pr-3 text-right"
+                  title={
+                    s.cost_source ? COST_NOTES[s.cost_source] : "No pricing for this model"
+                  }
+                >
+                  {s.cost === null ? NONE : formatCost(s.cost)}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>

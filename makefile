@@ -82,12 +82,12 @@ stats-sqlite:
 		ROUND(AVG(latency_ms), 0) AS avg_ms, \
 		SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) AS ok, \
 		SUM(CASE WHEN status_code IS NULL OR status_code >= 400 THEN 1 ELSE 0 END) AS errors, \
-		COALESCE(SUM(json_extract(response_json, '$$.usage.prompt_tokens')), 0) AS tok_in, \
-		COALESCE(SUM(json_extract(response_json, '$$.usage.completion_tokens')), 0) AS tok_out, \
-		COALESCE(SUM(json_extract(response_json, '$$.usage.total_tokens')), 0) AS tok_total, \
-		COALESCE(SUM(json_extract(response_json, '$$.usage.total_tokens')), 0) \
-		- COALESCE(SUM(json_extract(response_json, '$$.usage.prompt_tokens')), 0) \
-		- COALESCE(SUM(json_extract(response_json, '$$.usage.completion_tokens')), 0) AS tok_think, \
+		COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.prompt_tokens'), tok_in)), 0) AS tok_in, \
+		COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.completion_tokens'), tok_out)), 0) AS tok_out, \
+		COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.total_tokens'), COALESCE(tok_in, 0) + COALESCE(tok_out, 0))), 0) AS tok_total, \
+		COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.total_tokens'), COALESCE(tok_in, 0) + COALESCE(tok_out, 0))), 0) \
+		- COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.prompt_tokens'), tok_in)), 0) \
+		- COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.completion_tokens'), tok_out)), 0) AS tok_think, \
 		0 AS _sort \
 		FROM traces GROUP BY provider, model \
 		UNION ALL \
@@ -95,12 +95,12 @@ stats-sqlite:
 		ROUND(AVG(latency_ms), 0), \
 		SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END), \
 		SUM(CASE WHEN status_code IS NULL OR status_code >= 400 THEN 1 ELSE 0 END), \
-		COALESCE(SUM(json_extract(response_json, '$$.usage.prompt_tokens')), 0), \
-		COALESCE(SUM(json_extract(response_json, '$$.usage.completion_tokens')), 0), \
-		COALESCE(SUM(json_extract(response_json, '$$.usage.total_tokens')), 0), \
-		COALESCE(SUM(json_extract(response_json, '$$.usage.total_tokens')), 0) \
-		- COALESCE(SUM(json_extract(response_json, '$$.usage.prompt_tokens')), 0) \
-		- COALESCE(SUM(json_extract(response_json, '$$.usage.completion_tokens')), 0), \
+		COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.prompt_tokens'), tok_in)), 0), \
+		COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.completion_tokens'), tok_out)), 0), \
+		COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.total_tokens'), COALESCE(tok_in, 0) + COALESCE(tok_out, 0))), 0), \
+		COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.total_tokens'), COALESCE(tok_in, 0) + COALESCE(tok_out, 0))), 0) \
+		- COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.prompt_tokens'), tok_in)), 0) \
+		- COALESCE(SUM(COALESCE(json_extract(response_json, '$$.usage.completion_tokens'), tok_out)), 0), \
 		1 FROM traces) ORDER BY _sort, traces DESC;"
 	@echo ""
 	@echo "=== Cache hits ==="
@@ -124,32 +124,7 @@ stats-postgres:
 	@if [ -z "$$LLM_PROXY_DATABASE_URL" ]; then echo "LLM_PROXY_DATABASE_URL is not set"; exit 1; fi
 	@command -v psql >/dev/null 2>&1 || { echo "psql is required (install PostgreSQL client tools)"; exit 1; }
 	@echo "=== Traces by provider/model ==="
-	@psql "$$LLM_PROXY_DATABASE_URL" \
-		-c "SELECT provider, model, traces, avg_ms, ok, errors, tok_in, tok_out, tok_total, tok_think FROM ( \
-		SELECT provider, model, COUNT(*) AS traces, \
-		ROUND(AVG(latency_ms)::numeric, 0) AS avg_ms, \
-		SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) AS ok, \
-		SUM(CASE WHEN status_code IS NULL OR status_code >= 400 THEN 1 ELSE 0 END) AS errors, \
-		COALESCE(SUM((response_json::jsonb #>> '{usage,prompt_tokens}')::bigint), 0) AS tok_in, \
-		COALESCE(SUM((response_json::jsonb #>> '{usage,completion_tokens}')::bigint), 0) AS tok_out, \
-		COALESCE(SUM((response_json::jsonb #>> '{usage,total_tokens}')::bigint), 0) AS tok_total, \
-		COALESCE(SUM((response_json::jsonb #>> '{usage,total_tokens}')::bigint), 0) \
-		- COALESCE(SUM((response_json::jsonb #>> '{usage,prompt_tokens}')::bigint), 0) \
-		- COALESCE(SUM((response_json::jsonb #>> '{usage,completion_tokens}')::bigint), 0) AS tok_think, \
-		0 AS _sort \
-		FROM traces GROUP BY provider, model \
-		UNION ALL \
-		SELECT '---', '---', COUNT(*), \
-		ROUND(AVG(latency_ms)::numeric, 0), \
-		SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END), \
-		SUM(CASE WHEN status_code IS NULL OR status_code >= 400 THEN 1 ELSE 0 END), \
-		COALESCE(SUM((response_json::jsonb #>> '{usage,prompt_tokens}')::bigint), 0), \
-		COALESCE(SUM((response_json::jsonb #>> '{usage,completion_tokens}')::bigint), 0), \
-		COALESCE(SUM((response_json::jsonb #>> '{usage,total_tokens}')::bigint), 0), \
-		COALESCE(SUM((response_json::jsonb #>> '{usage,total_tokens}')::bigint), 0) \
-		- COALESCE(SUM((response_json::jsonb #>> '{usage,prompt_tokens}')::bigint), 0) \
-		- COALESCE(SUM((response_json::jsonb #>> '{usage,completion_tokens}')::bigint), 0), \
-		1 FROM traces) AS summary ORDER BY _sort, traces DESC;"
+	@psql "$$LLM_PROXY_DATABASE_URL" -f scripts/stats_postgres.sql
 	@echo ""
 	@echo "=== Cache hits ==="
 	@psql "$$LLM_PROXY_DATABASE_URL" \

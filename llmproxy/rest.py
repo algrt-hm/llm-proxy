@@ -36,6 +36,7 @@ from .constants import PACKAGE_NAME
 from .errors import error_response
 from .providers import PROVIDERS, ProviderConfig, build_auth
 from .retry import MAX_RETRIES, RETRYABLE_STATUSES, compute_delay, parse_retry_after
+from .tokens import RAW_KEYS, count_payload_tokens_async
 from .tracing import lookup_rest_cache, record_cache_hit, record_trace
 
 LOGGER = logging.getLogger(PACKAGE_NAME)
@@ -87,9 +88,6 @@ DROPPED_RESPONSE_HEADERS = {
 # refused the request rather than possibly having acted on it.
 IDEMPOTENT_METHODS = {"GET", "PUT", "DELETE"}
 DEFAULT_TIMEOUT_S = 30.0
-# Non-JSON text responses are stored as exactly this pair of keys.
-RAW_KEYS = {"raw", "content_type"}
-
 router = APIRouter()
 
 
@@ -307,15 +305,19 @@ async def rest_proxy(name: str, path: str, request: Request) -> Response:
     model = (path[:MAX_MODEL_LEN] or ROOT_PATH_MODEL) if valid_path else INVALID_PATH_MODEL
 
     async def trace(status_code: int | None, response_payload: object | None, error: str | None = None) -> None:
+        latency_ms = round((time.perf_counter() - started) * 1000)
+        tok_in, tok_out = await count_payload_tokens_async(trace_payload, response_payload)
         await record_trace(
             request_id=request_id,
             provider=name,
             model=model,
             status_code=status_code,
-            latency_ms=round((time.perf_counter() - started) * 1000),
+            latency_ms=latency_ms,
             request_payload=trace_payload,
             response_payload=response_payload,
             error=error,
+            tok_in=tok_in,
+            tok_out=tok_out,
         )
 
     if not valid_path:

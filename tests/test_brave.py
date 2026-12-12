@@ -96,6 +96,8 @@ async def test_forwards_query_and_injects_key(traces):
     assert trace["status_code"] == 200
     assert trace["request_payload"] == {"path": "llm/context", "params": [("q", "how deep"), ("freshness", "pw")]}
     assert "server-key" not in json.dumps(trace["request_payload"])
+    # Counted from path + query (two words with conftest's whitespace tokenizer) and the body.
+    assert (trace["tok_in"], trace["tok_out"]) == (2, 1)
 
 
 @pytest.mark.asyncio

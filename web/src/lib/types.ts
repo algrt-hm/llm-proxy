@@ -31,7 +31,10 @@ export interface ProviderModels {
 
 export interface ProviderModelStat {
   provider: string;
-  model: string;
+  /** null for a REST upstream: its calls are one row, not one per path */
+  model: string | null;
+  /** Most frequent `model` reported in the response bodies for this model (in); null when none report one (errors, pass-throughs) */
+  model_out: string | null;
   traces: number;
   avg_ms: number;
   ok: number;
@@ -40,6 +43,13 @@ export interface ProviderModelStat {
   tok_out: number;
   tok_total: number;
   tok_think: number;
+  /** Prompt tokens read from the provider's cache (usage.prompt_tokens_details.cached_tokens) */
+  tok_cached_in: number;
+  /** Prompt tokens written to the provider's cache (usage.prompt_tokens_details.cache_write_tokens) */
+  tok_cached_out: number;
+  /** USD: as charged (OpenRouter/Perplexity usage.cost), estimated from models.dev rates, or Brave's per-call price; null when unpriced */
+  cost: number | null;
+  cost_source: "reported" | "partial" | "estimated" | "per_call" | "free" | null;
 }
 
 export interface StatsTotals {
@@ -51,6 +61,10 @@ export interface StatsTotals {
   tok_out: number;
   tok_total: number;
   tok_think: number;
+  /** Prompt tokens read from the provider's cache (usage.prompt_tokens_details.cached_tokens) */
+  tok_cached_in: number;
+  /** Prompt tokens written to the provider's cache (usage.prompt_tokens_details.cache_write_tokens) */
+  tok_cached_out: number;
 }
 
 export interface StatsResponse {

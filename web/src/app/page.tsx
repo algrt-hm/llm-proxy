@@ -2,12 +2,37 @@
 
 import { useEffect, useState } from "react";
 import { fetchStats, fetchCacheHitStats } from "@/lib/api";
-import type { StatsResponse, CacheHitStatsResponse } from "@/lib/types";
-import { formatLatency, formatTokens, successRate } from "@/lib/utils";
+import type {
+  StatsResponse,
+  CacheHitStatsResponse,
+  ProviderModelStat,
+} from "@/lib/types";
+import {
+  formatCost,
+  formatLatency,
+  formatTokens,
+  successRate,
+} from "@/lib/utils";
 import TimeRangeSelect from "@/components/TimeRangeSelect";
 import StatsTable from "@/components/StatsTable";
 import BarChart from "@/components/BarChart";
 import { type TimeRangeValue, timeRangeToSince } from "@/lib/constants";
+
+type TokenField = "tok_in" | "tok_out" | "tok_total";
+
+/** Sum a per-model figure up to its provider. */
+function sumByProvider(
+  stats: ProviderModelStat[],
+  field: "traces" | TokenField
+): Record<string, number> {
+  return stats.reduce(
+    (acc, s) => {
+      acc[s.provider] = (acc[s.provider] || 0) + s[field];
+      return acc;
+    },
+    {} as Record<string, number>
+  );
+}
 
 export default function DashboardPage() {
   const [timeRange, setTimeRange] = useState<TimeRangeValue>("24h");
@@ -25,18 +50,28 @@ export default function DashboardPage() {
   const totals = stats?.totals;
 
   const tracesByProvider = stats
-    ? Object.entries(
-        stats.by_provider_model.reduce(
-          (acc, s) => {
-            acc[s.provider] = (acc[s.provider] || 0) + s.traces;
-            return acc;
-          },
-          {} as Record<string, number>
-        )
-      )
+    ? Object.entries(sumByProvider(stats.by_provider_model, "traces"))
         .map(([label, value]) => ({ label, value, provider: label }))
         .sort((a, b) => b.value - a.value)
     : [];
+
+  // The three token charts share one provider order (by total tokens), so a
+  // provider sits in the same place in each; providers with no tokens at all
+  // are left out.
+  const totalTokens = stats
+    ? sumByProvider(stats.by_provider_model, "tok_total")
+    : {};
+  const tokenProviders = Object.keys(totalTokens)
+    .filter((p) => totalTokens[p] > 0)
+    .sort((a, b) => totalTokens[b] - totalTokens[a]);
+  const tokensByProvider = (field: TokenField) => {
+    const sums = stats ? sumByProvider(stats.by_provider_model, field) : {};
+    return tokenProviders.map((p) => ({
+      label: p,
+      value: sums[p] || 0,
+      provider: p,
+    }));
+  };
 
   const latencyByProvider = stats
     ? Object.entries(
@@ -55,6 +90,22 @@ export default function DashboardPage() {
           value: Math.round(v.total / v.count),
           provider: label,
         }))
+        .sort((a, b) => b.value - a.value)
+    : [];
+
+  // Unpriced models (cost null) add nothing; providers with no cost are left out.
+  const costByProvider = stats
+    ? Object.entries(
+        stats.by_provider_model.reduce(
+          (acc, s) => {
+            if (s.cost !== null) acc[s.provider] = (acc[s.provider] || 0) + s.cost;
+            return acc;
+          },
+          {} as Record<string, number>
+        )
+      )
+        .filter(([, value]) => value > 0)
+        .map(([label, value]) => ({ label, value, provider: label }))
         .sort((a, b) => b.value - a.value)
     : [];
 
@@ -115,6 +166,28 @@ export default function DashboardPage() {
             Avg Latency by Provider (s)
           </h3>
           <BarChart data={latencyByProvider} formatValue={(ms) => (ms / 1000).toFixed(1) + "s"} />
+        </div>
+      </div>
+
+      {/* Token charts */}
+      <div className="grid grid-cols-2 gap-6 mb-8">
+        {(
+          [
+            ["tok_in", "Tokens In by Provider"],
+            ["tok_out", "Tokens Out by Provider"],
+            ["tok_total", "Total Tokens by Provider"],
+          ] as const
+        ).map(([field, title]) => (
+          <div key={field} className="border rounded-lg p-4">
+            <h3 className="text-sm font-medium text-zinc-500 mb-3">{title}</h3>
+            <BarChart data={tokensByProvider(field)} formatValue={formatTokens} />
+          </div>
+        ))}
+        <div className="border rounded-lg p-4">
+          <h3 className="text-sm font-medium text-zinc-500 mb-3">
+            Est. Cost by Provider ($)
+          </h3>
+          <BarChart data={costByProvider} formatValue={formatCost} />
         </div>
       </div>
 

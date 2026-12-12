@@ -2,6 +2,7 @@ import asyncio
 import codecs
 import json
 import logging
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
@@ -51,6 +52,7 @@ from .providers import (
 from .rest import log_rest_upstreams, rest_status
 from .rest import router as rest_router
 from .ratelimit import AnthropicRateLimiter, GeminiRateLimiter, OpenAIRateLimiter, RateLimiter, estimate_tokens
+from .tokens import warm_in_background as warm_tokenizer
 from .retry import (
     MAX_RETRIES,
     RETRYABLE_STATUSES,
@@ -73,6 +75,15 @@ from .constants import PACKAGE_NAME
 
 TIMEOUT_S = float(getenv("LLM_PROXY_TIMEOUT_S", "900"))
 MAX_IDEMPOTENCY_KEY_LEN = 256
+# OpenAI prompt caching (GPT-5.6 and later): "implicit" (OpenAI's default)
+# writes every prompt of 1,024+ tokens to the cache at 1.25x the input rate;
+# "explicit" writes only up to breakpoints the client marks, so with none
+# marked nothing is written or charged extra. When set, the mode is added to
+# OpenAI chat requests that don't choose one. Unset: requests go as sent.
+OPENAI_PROMPT_CACHE_MODES = {"implicit", "explicit"}
+# gpt-<major>[.<minor>] at the start of a model id; older models answer 400
+# "prompt_cache_options is not supported on this model".
+_GPT_VERSION_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?:-|$)")
 LOGGER = logging.getLogger(PACKAGE_NAME)
 
 anthropic_rate_limiter = AnthropicRateLimiter()
@@ -140,6 +151,7 @@ async def lifespan(app: FastAPI):
     app.state.provider_status = provider_status
     log_validation_results(provider_status)
     log_rest_upstreams()
+    log_openai_prompt_cache_mode()
     provider_models, models_fetched_at = await get_or_fetch_models()
     app.state.provider_models = provider_models
     app.state.provider_models_fetched_at = models_fetched_at
@@ -148,6 +160,8 @@ async def lifespan(app: FastAPI):
     anthropic_limits = await get_or_fetch_anthropic_limits()
     app.state.anthropic_live_limit_count = anthropic_rate_limiter.apply_live_limits(anthropic_limits, rpm_key=RPM_TYPE, tpm_key=TPM_TYPE)
     refresh_task = asyncio.create_task(_refresh_models_periodically(app))
+    # Pass-through token counts need tiktoken's vocabulary, a download on first use.
+    warm_tokenizer()
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_S) as client:
             app.state.http_client = client
@@ -476,6 +490,35 @@ def _inject_anthropic_cache_control(payload: dict) -> dict:
         _mark(messages[-2])
 
     return {**payload, "messages": messages}
+
+
+def _openai_prompt_cache_mode() -> str | None:
+    mode = getenv("OPENAI_PROMPT_CACHE_MODE", "").strip().lower()
+    return mode if mode in OPENAI_PROMPT_CACHE_MODES else None
+
+
+def _supports_prompt_cache_options(model: str) -> bool:
+    """True for GPT-5.6 and later, the models that accept ``prompt_cache_options``."""
+    match = _GPT_VERSION_RE.match(model)
+    return match is not None and (int(match.group(1)), int(match.group(2) or 0)) >= (5, 6)
+
+
+def _inject_openai_prompt_cache_mode(payload: dict, model: str) -> dict:
+    """Add ``OPENAI_PROMPT_CACHE_MODE`` as ``prompt_cache_options.mode`` where the model takes it and the client set none."""
+    mode = _openai_prompt_cache_mode()
+    if mode is None or "prompt_cache_options" in payload or not _supports_prompt_cache_options(model):
+        return payload
+    return {**payload, "prompt_cache_options": {"mode": mode}}
+
+
+def log_openai_prompt_cache_mode() -> None:
+    raw = getenv("OPENAI_PROMPT_CACHE_MODE", "").strip()
+    if not raw:
+        return
+    if _openai_prompt_cache_mode() is None:
+        LOGGER.warning("OPENAI_PROMPT_CACHE_MODE=%r ignored: expected one of %s", raw, ", ".join(sorted(OPENAI_PROMPT_CACHE_MODES)))
+    else:
+        LOGGER.info("OpenAI prompt cache mode: %s (GPT-5.6+ chat requests that don't set prompt_cache_options)", raw.lower())
 
 
 def _rate_limiter_for(provider: str) -> RateLimiter | None:
@@ -1008,10 +1051,16 @@ async def chat_completions(request: Request, payload: ChatCompletionRequest):
     incoming_payload.pop("cache", None)
     trace_payload = {**incoming_payload, "model": upstream_model, "stream": stream}
 
-    # Anthropic prompt-caching breakpoints are injected before the cache and
-    # idempotency lookups: traces record the payload as sent upstream, so
-    # lookup hashes must be computed from the same (injected) payload.
-    outgoing_payload = _inject_anthropic_cache_control(trace_payload) if provider == "anthropic" else trace_payload
+    # Anthropic prompt-caching breakpoints and the OpenAI prompt-cache mode are
+    # injected before the cache and idempotency lookups: traces record the
+    # payload as sent upstream, so lookup hashes must be computed from the same
+    # (injected) payload.
+    if provider == "anthropic":
+        outgoing_payload = _inject_anthropic_cache_control(trace_payload)
+    elif provider == "openai":
+        outgoing_payload = _inject_openai_prompt_cache_mode(trace_payload, upstream_model)
+    else:
+        outgoing_payload = trace_payload
 
     # --- Idempotency check (non-streaming only) ---
     if idempotency_key and not stream:

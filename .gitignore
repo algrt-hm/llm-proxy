@@ -6,6 +6,7 @@ openapi.json
 uv.lock
 CLAUDE.md
 PLAN.md
+review.md
 
 # Python-generated files
 __pycache__/
