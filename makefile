@@ -29,7 +29,7 @@ CHEAP_OPENAI_MODEL = gpt-5-nano
 CHEAP_OPENROUTER_MODEL = moonshotai/kimi-k2.6
 CHEAP_PERPLEXITY_MODEL = sonar-pro
 CHEAP_GEMINI_MODEL = gemini-3-flash-preview
-CHEAP_CEREBRAS_MODEL = gemma-4-31b
+CHEAP_CEREBRAS_MODEL = inkling-2-small
 CHEAP_ANTHROPIC_MODEL = claude-haiku-4-5-20251001
 CHEAP_DEEPSEEK_MODEL = deepseek-v4-flash
 

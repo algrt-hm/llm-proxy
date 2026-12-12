@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from os import getenv
 from pathlib import Path
@@ -245,11 +246,12 @@ def _enrich_models(
                 entry["max_output_tokens"] = info["output"]
 
 
-async def fetch_all_models() -> dict[str, ModelList]:
+async def fetch_all_models(providers: Collection[str] | None = None) -> dict[str, ModelList]:
+    target_providers = PROVIDERS if providers is None else tuple(p for p in PROVIDERS if p in providers)
     async with httpx.AsyncClient(timeout=FETCH_TIMEOUT_S) as client:
         # Determine which providers have keys configured.
         names: list[str] = []
-        for name in PROVIDERS:
+        for name in target_providers:
             config = get_provider_config(name)
             if not config.api_key:
                 LOGGER.info("Skipping model fetch for %s (no API key)", name)
@@ -265,16 +267,40 @@ async def fetch_all_models() -> dict[str, ModelList]:
                 LOGGER.warning("Failed to fetch models for %s: %s", name, exception)
                 return name, []
 
-        # Fetch all providers + models.dev concurrently.
+        # Fetch selected providers (+ models.dev if any selected provider uses it) concurrently.
         provider_tasks = [_safe_fetch(n) for n in names]
-        dev_task = _fetch_models_dev(client)
-        all_results = await asyncio.gather(*provider_tasks, dev_task)
+        if any(n in _MODELS_DEV_PROVIDERS for n in names):
+            all_results = await asyncio.gather(*provider_tasks, _fetch_models_dev(client))
+            models_dev = all_results[-1]
+            results: dict[str, ModelList] = dict(all_results[:-1])
+        else:
+            all_results = await asyncio.gather(*provider_tasks)
+            models_dev = {}
+            results = dict(all_results)
 
-        models_dev = all_results[-1]
-        results: dict[str, ModelList] = dict(all_results[:-1])
         lookup = _build_context_lookup(models_dev)
         _enrich_models(results, lookup)
     return results
+
+
+def _merge_models(
+    previous: dict[str, ModelList] | None,
+    fresh: dict[str, ModelList],
+) -> dict[str, ModelList]:
+    """Keep the previous list for any provider whose fresh fetch came back empty.
+
+    Providers absent from ``fresh`` (no API key any more) are dropped.
+    """
+    if not previous:
+        return fresh
+    merged: dict[str, ModelList] = {}
+    for name, models in fresh.items():
+        if not models and previous.get(name):
+            LOGGER.warning("Empty model list for %s; keeping the previous %d models", name, len(previous[name]))
+            merged[name] = previous[name]
+        else:
+            merged[name] = models
+    return merged
 
 
 def _cache_path() -> Path:
@@ -284,7 +310,7 @@ def _cache_path() -> Path:
     return DEFAULT_CACHE_PATH
 
 
-def load_model_cache(path: Path) -> dict[str, ModelList] | None:
+def load_model_cache(path: Path) -> tuple[dict[str, ModelList], datetime] | None:
     if not path.is_file():
         return None
     try:
@@ -304,7 +330,7 @@ def load_model_cache(path: Path) -> dict[str, ModelList] | None:
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=UTC)
 
-    if datetime.now(UTC) - ts > CACHE_MAX_AGE:
+    if datetime.now(UTC) - ts >= CACHE_MAX_AGE:
         return None
 
     providers = data.get("providers")
@@ -315,12 +341,17 @@ def load_model_cache(path: Path) -> dict[str, ModelList] | None:
     for name, models in providers.items():
         if isinstance(models, list):
             results[name] = models
-    return results if results else None
+    return (results, ts) if any(results.values()) else None
 
 
-def save_model_cache(path: Path, results: dict[str, ModelList]) -> None:
+def save_model_cache(
+    path: Path,
+    results: dict[str, ModelList],
+    *,
+    fetched_at: datetime | None = None,
+) -> None:
     data = {
-        "fetched_at": datetime.now(UTC).isoformat(),
+        "fetched_at": (fetched_at or datetime.now(UTC)).isoformat(),
         "providers": results,
     }
     try:
@@ -329,16 +360,53 @@ def save_model_cache(path: Path, results: dict[str, ModelList]) -> None:
         LOGGER.warning("Failed to write model cache: %s", exception)
 
 
-async def get_or_fetch_models(path: Path | None = None) -> dict[str, ModelList]:
+async def get_or_fetch_models(
+    path: Path | None = None,
+    *,
+    force_refresh: bool = False,
+    previous: dict[str, ModelList] | None = None,
+) -> tuple[dict[str, ModelList], datetime]:
     if path is None:
         path = _cache_path()
 
-    cached = load_model_cache(path)
-    if cached is not None:
-        LOGGER.info("Using cached model list (from %s)", path)
-        return cached
+    if not force_refresh:
+        cached = load_model_cache(path)
+        if cached is not None:
+            LOGGER.info("Using cached model list (from %s)", path)
+            return cached
 
     LOGGER.info("Fetching provider model lists...")
-    results = await fetch_all_models()
-    save_model_cache(path, results)
-    return results
+    results = _merge_models(previous, await fetch_all_models())
+    now = datetime.now(UTC)
+    if any(results.values()):
+        save_model_cache(path, results, fetched_at=now)
+    return results, now
+
+
+async def refresh_provider_models(
+    provider: str,
+    *,
+    previous: dict[str, ModelList] | None = None,
+    path: Path | None = None,
+    fetched_at: datetime | None = None,
+) -> tuple[dict[str, ModelList], datetime]:
+    """Fetch models for a single *provider* and merge into *previous*."""
+    LOGGER.info("Fetching model list for %s...", provider)
+    fresh = await fetch_all_models(providers=(provider,))
+    merged = dict(previous or {})
+    if provider in fresh:
+        if not fresh[provider] and merged.get(provider):
+            LOGGER.warning(
+                "Empty model list for %s; keeping the previous %d models",
+                provider,
+                len(merged[provider]),
+            )
+        else:
+            merged[provider] = fresh[provider]
+    else:
+        merged.pop(provider, None)
+
+    now = datetime.now(UTC)
+    if any(merged.values()):
+        save_model_cache(path or _cache_path(), merged, fetched_at=fetched_at or now)
+    return merged, now

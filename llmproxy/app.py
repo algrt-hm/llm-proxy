@@ -4,7 +4,8 @@ import json
 import logging
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from os import getenv
 from types import EllipsisType
 from typing import Any
@@ -38,7 +39,7 @@ from .openai import (
     build_openai_stream_chunk,
     usage_to_openai,
 )
-from .models import get_or_fetch_models
+from .models import CACHE_MAX_AGE, get_or_fetch_models, refresh_provider_models
 from .providers import (
     PROVIDERS,
     build_auth,
@@ -79,6 +80,57 @@ gemini_rate_limiter = GeminiRateLimiter()
 openai_rate_limiter = OpenAIRateLimiter()
 
 
+async def _refresh_models(
+    app: FastAPI,
+    *,
+    requested_at: datetime | None = None,
+    provider: str | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Refresh all provider models or a single *provider*, coalescing concurrent callers."""
+    state = app.state
+    async with state.provider_models_lock:
+        if provider is None:
+            if requested_at is not None and state.provider_models_fetched_at >= requested_at:
+                return state.provider_models
+            fresh, ts = await get_or_fetch_models(force_refresh=True, previous=state.provider_models)
+            state.provider_models = fresh
+            state.provider_models_fetched_at = ts
+            return fresh
+
+        candidates = [
+            t
+            for t in (
+                state.provider_models_fetched_at,
+                state.provider_models_provider_refreshed_at.get(provider),
+            )
+            if t is not None
+        ]
+        last_refreshed = max(candidates, default=None)
+        if requested_at is not None and last_refreshed is not None and last_refreshed >= requested_at:
+            return state.provider_models
+        merged, refreshed_at = await refresh_provider_models(
+            provider,
+            previous=state.provider_models,
+            fetched_at=state.provider_models_fetched_at,
+        )
+        state.provider_models = merged
+        state.provider_models_provider_refreshed_at[provider] = refreshed_at
+        return merged
+
+
+async def _refresh_models_periodically(app: FastAPI) -> None:
+    """Keep app.state.provider_models fresh in the background once CACHE_MAX_AGE elapses."""
+    while True:
+        age = datetime.now(UTC) - app.state.provider_models_fetched_at
+        await asyncio.sleep(max((CACHE_MAX_AGE - age).total_seconds(), 60.0))
+        if datetime.now(UTC) - app.state.provider_models_fetched_at < CACHE_MAX_AGE:
+            continue
+        try:
+            await _refresh_models(app)
+        except Exception:  # noqa: BLE001
+            LOGGER.exception("Periodic model refresh failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print(f"LLM_PROXY_DB_URL={redact_db_url(DB_URL)}")
@@ -88,13 +140,22 @@ async def lifespan(app: FastAPI):
     app.state.provider_status = provider_status
     log_validation_results(provider_status)
     log_rest_upstreams()
-    provider_models = await get_or_fetch_models()
+    provider_models, models_fetched_at = await get_or_fetch_models()
     app.state.provider_models = provider_models
+    app.state.provider_models_fetched_at = models_fetched_at
+    app.state.provider_models_provider_refreshed_at = {}
+    app.state.provider_models_lock = asyncio.Lock()
     anthropic_limits = await get_or_fetch_anthropic_limits()
     app.state.anthropic_live_limit_count = anthropic_rate_limiter.apply_live_limits(anthropic_limits, rpm_key=RPM_TYPE, tpm_key=TPM_TYPE)
-    async with httpx.AsyncClient(timeout=TIMEOUT_S) as client:
-        app.state.http_client = client
-        yield
+    refresh_task = asyncio.create_task(_refresh_models_periodically(app))
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT_S) as client:
+            app.state.http_client = client
+            yield
+    finally:
+        refresh_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await refresh_task
 
 
 app = FastAPI(title="llm-proxy", lifespan=lifespan)
@@ -139,6 +200,18 @@ async def props() -> dict:
         "chat_template": "",
         "default_generation_settings": {},
     }
+
+
+async def _get_provider_models(
+    request: Request,
+    *,
+    refresh: bool = False,
+    provider: str | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    if not refresh:
+        return request.app.state.provider_models
+    requested_at = datetime.now(UTC)
+    return await _refresh_models(request.app, requested_at=requested_at, provider=provider)
 
 
 @app.get("/api/tags")
@@ -204,22 +277,31 @@ async def get_model(provider: str, model_id: str, request: Request) -> JSONRespo
 
 
 @app.get("/v1/models/{provider}")
-async def list_models(provider: str, request: Request, after: str | None = None) -> JSONResponse:
+async def list_models(
+    provider: str,
+    request: Request,
+    after: str | None = None,
+    refresh: bool = False,
+) -> JSONResponse:
     provider = provider.lower()
     if provider not in PROVIDERS:
         return JSONResponse(
             status_code=404,
             content={"error": {"message": f"Unknown provider: {provider}"}},
         )
-    models = request.app.state.provider_models
+    models = await _get_provider_models(request, refresh=refresh, provider=provider)
     data = _filter_by_created(models.get(provider, []), after)
     return JSONResponse(content={"object": "list", "data": data})
 
 
 @app.get("/api/v1/models")
 @app.get("/v1/models")
-async def list_all_models(request: Request, after: str | None = None) -> JSONResponse:
-    models = request.app.state.provider_models
+async def list_all_models(
+    request: Request,
+    after: str | None = None,
+    refresh: bool = False,
+) -> JSONResponse:
+    models = await _get_provider_models(request, refresh=refresh)
     data = []
     for provider, model_list in models.items():
         for m in _filter_by_created(model_list, after):

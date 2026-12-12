@@ -120,7 +120,7 @@ make run
 | `LLM_PROXY_RUN_ALT_POSTGRES` | off | Run the strict startup check (valid `LLM_PROXY_DB_URL` and every provider key set; see Getting started). Set by `make run` |
 | `LLM_PROXY_MAX_RETRIES` | `2` | Max retry attempts on transient upstream errors (429, 502, 503, 504) |
 | `LLM_PROXY_RETRY_BASE_DELAY_S` | `1.0` | Base backoff delay (seconds); baseline delay is `base * 2^attempt` (capped at 30s inside shared retry helper) |
-| `LLM_PROXY_MODELS_CACHE` | `./llmproxy_models.json` | Path to cached model lists (re-fetches after 24h) |
+| `LLM_PROXY_MODELS_CACHE` | `./llmproxy_models.json` | Path to cached model lists (refreshed automatically after 24h in the background, or immediately via `GET /v1/models?refresh=true`) |
 | `ANTHROPIC_ADMIN_API_KEY` | _(unset)_ | Admin API key (`sk-ant-admin01-…`), tried only if `ANTHROPIC_API_KEY` is refused by the Admin API. Neither accepted → the static table below is used |
 | `LLM_PROXY_ANTHROPIC_LIMITS_CACHE` | `./llmproxy_anthropic_limits.json` | Path to cached Anthropic rate limits (re-fetches after 24h) |
 | `LLM_PROXY_DATABASE_URL` | — | Postgres connection string used by the web frontend and `make run`/`make stats-postgres` (plain `postgresql://`, e.g. `postgresql://postgres@myhost/llm-proxy`) |
@@ -367,6 +367,8 @@ Per-upstream settings (`<NAME>` is the upper-cased name):
 The server binds to `0.0.0.0` by default, so it is accessible to other machines on the LAN.
 For OpenAI-compatible clients on the same network, use `http://<LAN_IP>:6969/v1` as the base URL (no API key required).
 Clients that probe for Ollama or llama.cpp endpoints (e.g. Open WebUI) will also work — the proxy responds to `/api/tags`, `/api/show`, `/api/v1/models`, `/version`, and `/props`.
+
+Model lists are fetched at startup and cached to `LLM_PROXY_MODELS_CACHE`. The running process re-fetches them in the background once the cache is 24 h old without blocking discovery endpoints, and `GET /v1/models?refresh=true` (also `/api/v1/models`, or `/v1/models/{provider}?refresh=true` to refresh only that provider) forces an immediate re-fetch with concurrent refreshes coalesced. If a provider returns an empty list on a refresh, its previous list is kept.
 
 ## Running as a systemd service
 
