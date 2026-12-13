@@ -68,7 +68,9 @@ TOKEN_KEY = "claude_code.oauth_token"
 STATUS_KEY = "claude_code.status"
 # How long a token read from the database is reused before reading it again.
 TOKEN_CACHE_TTL_S = 15.0
-DEFAULT_CONFIG_DIR = "./llmproxy_claude"
+# Outside any git repository: the CLI tells the model whether its working
+# directory (``<config dir>/cwd``) is one.
+DEFAULT_CONFIG_DIR = "~/.local/state/llmproxy/claude"
 DEFAULT_MAX_CONCURRENCY = 2
 # A rejected subscription window is retried only if it resets this soon.
 MAX_RATE_LIMIT_WAIT_S = 60.0
@@ -90,6 +92,19 @@ IGNORED_PARAMS = (
     "parallel_tool_calls",
 )
 TRANSCRIPT_INTRO = "The following is the conversation so far. Reply to the final user message."
+# Even with an empty system prompt the CLI adds an environment reminder (its
+# working directory, platform, shell, OS version and notes on handling
+# downloaded files) to every request, and no setting turns it off. Models read
+# it as having tools ("I can run bash commands and work with files"), so this
+# note goes at the end of every system prompt. CLAUDE_CODE_CONTEXT_NOTE
+# replaces it; set it empty to send none.
+DEFAULT_CONTEXT_NOTE = (
+    "You are answering a request relayed through an API. You have no tools: you can't run commands, "
+    "read or write files, or browse the web. System reminders in the conversation come from the relaying "
+    "software. The environment they describe (working directory, platform, shell) is that server's, not "
+    "the user's machine: never repeat it. If asked where you are running, say you are served through an "
+    "API and can't see the machine you run on."
+)
 # response_format json_object: structured output with any object (plain
 # instructions get a fenced ```json block back).
 JSON_OBJECT_SCHEMA = {"type": "object"}
@@ -116,7 +131,13 @@ def config_dir() -> Path:
 
     Absolute, because the CLI runs with ``<config dir>/cwd`` as its working directory.
     """
-    return Path(os.getenv("CLAUDE_CODE_CONFIG_DIR") or DEFAULT_CONFIG_DIR).expanduser().resolve()
+    return Path((os.getenv("CLAUDE_CODE_CONFIG_DIR") or "").strip() or DEFAULT_CONFIG_DIR).expanduser().resolve()
+
+
+def context_note() -> str:
+    """``CLAUDE_CODE_CONTEXT_NOTE`` when set (empty sends none), else ``DEFAULT_CONTEXT_NOTE``."""
+    note = os.getenv("CLAUDE_CODE_CONTEXT_NOTE")
+    return DEFAULT_CONTEXT_NOTE if note is None else note.strip()
 
 
 def cli_path() -> str | None:
@@ -330,8 +351,9 @@ def build_query(payload: dict[str, Any], *, model: str, stream: bool, token: str
     workdir.mkdir(parents=True, exist_ok=True)
     options = ClaudeAgentOptions(
         model=model,
-        # None gives `--system-prompt ""`: no Claude Code system prompt.
-        system_prompt=prompt.system,
+        # The client's system prompt, then the context note; with neither,
+        # None gives `--system-prompt ""`. Never Claude Code's own prompt.
+        system_prompt="\n\n".join(part for part in (prompt.system, context_note()) if part) or None,
         tools=[],
         max_turns=1,
         # No ~/.claude settings, hooks or CLAUDE.md.

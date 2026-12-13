@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -209,7 +210,7 @@ def env(monkeypatch, tmp_path, store, traces):  # noqa: ARG001
     """A token in the environment, a temporary config dir, fresh adapter state, no real sleeps."""
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
     monkeypatch.setenv("CLAUDE_CODE_CONFIG_DIR", str(tmp_path / "claude"))
-    for name in ("CLAUDE_CODE_CLI_PATH", "CLAUDE_CODE_MAX_CONCURRENCY", "LLM_PROXY_TIMEOUT_S", "ANTHROPIC_BASE_URL"):
+    for name in ("CLAUDE_CODE_CLI_PATH", "CLAUDE_CODE_MAX_CONCURRENCY", "LLM_PROXY_TIMEOUT_S", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_CONTEXT_NOTE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(cc, "_concurrency", cc._Concurrency())
     monkeypatch.setattr(cc, "_status", {})
@@ -291,7 +292,7 @@ def test_build_query_matches_the_plain_cli_call(env):
     prompt, options = cc.build_query({"messages": [{"role": "user", "content": "hi"}]}, model=MODEL, stream=False, token=TOKEN)
     assert prompt == "hi"
     assert options.model == MODEL
-    assert options.system_prompt is None  # --system-prompt ""
+    assert options.system_prompt == cc.DEFAULT_CONTEXT_NOTE  # never Claude Code's own prompt
     assert options.tools == []
     assert options.max_turns == 1
     assert options.setting_sources == []
@@ -322,6 +323,38 @@ def test_base_url_left_alone_when_unset(env):
     env_vars = cc.build_env(TOKEN)
     assert "ANTHROPIC_BASE_URL" not in env_vars
     assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in env_vars
+
+
+def test_context_note_follows_the_client_system_prompt(env):
+    messages = [{"role": "system", "content": "Be terse."}, {"role": "user", "content": "hi"}]
+    _, options = cc.build_query({"messages": messages}, model=MODEL, stream=False, token=TOKEN)
+    assert options.system_prompt == f"Be terse.\n\n{cc.DEFAULT_CONTEXT_NOTE}"
+
+
+def test_context_note_can_be_replaced_or_turned_off(env, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_CONTEXT_NOTE", "  You are a chat model.  ")
+    _, options = cc.build_query({"messages": [{"role": "user", "content": "hi"}]}, model=MODEL, stream=False, token=TOKEN)
+    assert options.system_prompt == "You are a chat model."
+
+    for off in ("", "   "):
+        monkeypatch.setenv("CLAUDE_CODE_CONTEXT_NOTE", off)
+        _, options = cc.build_query({"messages": [{"role": "user", "content": "hi"}]}, model=MODEL, stream=False, token=TOKEN)
+        assert options.system_prompt is None  # --system-prompt ""
+    messages = [{"role": "system", "content": "Be terse."}, {"role": "user", "content": "hi"}]
+    _, options = cc.build_query({"messages": messages}, model=MODEL, stream=False, token=TOKEN)
+    assert options.system_prompt == "Be terse."
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_default_config_dir_is_outside_the_checkout(monkeypatch, value):
+    """The CLI tells the model whether its working directory is a git repository. Unset, empty
+    and whitespace-only all mean the default (not a space-named directory under the cwd)."""
+    if value is None:
+        monkeypatch.delenv("CLAUDE_CODE_CONFIG_DIR", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_CONFIG_DIR", value)
+    assert cc.config_dir() == Path("~/.local/state/llmproxy/claude").expanduser().resolve()
+    assert Path(__file__).resolve().parents[1] not in cc.config_dir().parents
 
 
 def test_cli_path_override(env, monkeypatch):
@@ -498,7 +531,7 @@ async def test_chat_completion(env, monkeypatch):
     assert body["claude_code"]["api_key_source"] == "none"
     assert body["claude_code"]["total_cost_usd"] == 0.0012
     prompt, options = fake.calls[0]
-    assert prompt == "hi" and options.system_prompt == "Be nice."
+    assert prompt == "hi" and options.system_prompt == f"Be nice.\n\n{cc.DEFAULT_CONTEXT_NOTE}"
 
     trace = env.traces[-1]
     assert trace["provider"] == "anthropic" and trace["model"] == MODEL and trace["status_code"] == 200

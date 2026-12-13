@@ -126,7 +126,8 @@ make run
 | `LLM_PROXY_MODELS_CACHE` | `./llmproxy_models.json` | Path to cached model lists (refreshed automatically after 24h in the background, or immediately via `GET /v1/models?refresh=true`) |
 | `CLAUDE_CODE_OAUTH_TOKEN` | — | Claude subscription token (from `claude setup-token`) for `anthropic/` requests, used only when none is saved on the viewer's Claude Code page |
 | `CLAUDE_CODE_MAX_CONCURRENCY` | `2` | Most Claude Code processes running at once; further `anthropic/` requests wait |
-| `CLAUDE_CODE_CONFIG_DIR` | `./llmproxy_claude` | Claude Code's configuration directory (its `CLAUDE_CONFIG_DIR`), kept apart from `~/.claude` |
+| `CLAUDE_CODE_CONFIG_DIR` | `~/.local/state/llmproxy/claude` | Claude Code's configuration directory (its `CLAUDE_CONFIG_DIR`), kept apart from `~/.claude`; the CLI runs in its `cwd` subdirectory, which should not be inside a git repository |
+| `CLAUDE_CODE_CONTEXT_NOTE` | a built-in note | Text added at the end of every `anthropic/` system prompt to tell the model it has no tools and that the CLI's environment reminder describes the server. Empty sends none |
 | `CLAUDE_CODE_CLI_PATH` | bundled | A `claude` binary to run instead of the one bundled with the SDK. It must be 2.1.248 or later: older versions ignore the verbatim-prompt flag, so message text could trigger slash commands or `@path` file reads |
 | `LLM_PROXY_DATABASE_URL` | — | Postgres connection string used by the web frontend and `make run`/`make stats-postgres` (plain `postgresql://`, e.g. `postgresql://postgres@myhost/llm-proxy`) |
 
@@ -155,7 +156,8 @@ Like the proxy, the viewer has no login: anyone who can reach it can replace the
 
 ### What a request becomes
 
-- **System prompt:** `system` and `developer` messages become `--system-prompt`. Without them the system prompt is empty rather than Claude Code's. The CLI still sends a short preamble of its own, which a subscription token requires (about 500 input tokens), so the model may describe itself as Claude Code.
+- **System prompt:** `system` and `developer` messages become `--system-prompt`, followed by a short note (below). Claude Code's own system prompt is never used.
+- **What the CLI adds:** every request also carries, from the CLI itself, the line "You are a Claude agent, built on Anthropic's Claude Agent SDK." ahead of the system prompt. Reminders in front of the user's message give the model id and today's date, and describe the CLI's environment: its working directory, whether that is a git repository, the platform, shell and OS version, and notes on handling downloaded files. No setting turns the environment reminder off; bare mode does, but it refuses subscription tokens. Left alone, models read it as having tools ("I can run bash commands and work with files"). So the proxy ends every system prompt with a note saying the model has no tools and that the environment belongs to the relaying server, not the user's machine. Set `CLAUDE_CODE_CONTEXT_NOTE` to replace the note, or to an empty value to send none. With the note, models stop claiming tools, but asked directly where they run, some (Sonnet 5 in testing) still describe the server's OS and folder. The note is the same for every request (`CLAUDE_CODE_CONTEXT_NOTE` applies to the whole process), so a client prompt that asks the model to play a shell or tool environment may get pushback from it. The response cache keys on the client's request, not on what is sent to Claude Code, so changing or disabling the note doesn't invalidate cached answers: send `"cache": false` to refresh one.
 - **Conversation:** the last message must be a user message, and it becomes the prompt. The CLI can't be handed a prior conversation, so earlier turns are flattened into a transcript in front of it (`[user]`, `[assistant]` and `[tool result]` blocks). Only text is sent; images and other parts are skipped with a warning.
 - **Isolation:** no built-in tools, one turn, no settings, hooks or `CLAUDE.md` from `~/.claude`, and no session transcripts. Message text is delivered verbatim, with no slash commands and no `@path` file mentions, so a chat message can't make the CLI read a file on the proxy host.
 - **Refused with `400`:** `tools`, `functions` and `n > 1`. Claude Code runs its own tool loop and can't hand tool calls back to the client.
@@ -191,14 +193,14 @@ Streaming (`stream: true`) sends text deltas as they arrive, thinking as `reason
 
 Server errors and crashes are retried like the HTTP providers' (`LLM_PROXY_MAX_RETRIES`, exponential backoff). A usage limit is retried only when its window resets within a minute. There is no client-side rate limiter for anthropic. Anthropic enforces the subscription's 5-hour and 7-day windows itself, and the latest utilisation the CLI reported is shown on the Claude Code page and in `/status`.
 
-Each request is a CLI process of a few hundred MB, so at most `CLAUDE_CODE_MAX_CONCURRENCY` (default 2) run at once and the rest wait their turn. The CLI keeps its configuration in `CLAUDE_CODE_CONFIG_DIR` (default `./llmproxy_claude`, gitignored), apart from `~/.claude`.
+Each request is a CLI process of a few hundred MB, so at most `CLAUDE_CODE_MAX_CONCURRENCY` (default 2) run at once and the rest wait their turn. The CLI keeps its configuration in `CLAUDE_CODE_CONFIG_DIR` (default `~/.local/state/llmproxy/claude`), apart from `~/.claude`, and runs in its `cwd` subdirectory. That directory is outside the checkout on purpose: the CLI tells the model whether its working directory is a git repository. A `llmproxy_claude` directory left in the checkout by an earlier version can be deleted.
 
 `GET /status` reports `providers.anthropic` from the token, checked on every call, and a `claude_code` block:
 
 ```json
 "claude_code": {
   "token": {"saved": true, "source": "db", "masked": "sk-ant-oat01-…wxyz", "saved_at": "2026-12-13T12:46:43+00:00"},
-  "cli_version": "2.1.346", "cli_path": "bundled", "config_dir": "/home/mike/repos/llm-proxy/llmproxy_claude",
+  "cli_version": "2.1.346", "cli_path": "bundled", "config_dir": "/home/mike/.local/state/llmproxy/claude",
   "max_concurrency": 2, "in_flight": 0, "waiting": 0, "api_key_source": "none",
   "last_request": {"at": "…", "request_id": "…", "model": "claude-fable-5-1", "ok": true, "http_status": 200, "error": null},
   "last_success_at": "…",
