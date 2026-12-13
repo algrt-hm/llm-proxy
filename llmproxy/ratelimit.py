@@ -2,22 +2,10 @@ import asyncio
 import logging
 import time
 from collections import deque
-from os import getenv
 
 from .constants import PACKAGE_NAME
 
 LOGGER = logging.getLogger(PACKAGE_NAME)
-
-
-def _int_env(name: str, default: int) -> int:
-    raw = getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        LOGGER.warning("Invalid %s=%r, using default %d", name, raw, default)
-        return default
 
 
 RPM = 22  # ~10% below Gemini free-tier limit (25 RPM)
@@ -84,9 +72,6 @@ class RateLimiter:
         self.default_rpm = default_rpm
         self.default_tpm = default_tpm
         self.model_limits = model_limits or {}
-        # Exact-match limits fetched from the provider at startup; these win
-        # over the static prefix table.  Empty unless apply_live_limits ran.
-        self.live_limits: dict[str, tuple[int, int]] = {}
         # model -> deque of [timestamp, prompt_tokens] slots
         self._windows: dict[str, deque[list[float | int]]] = {}
         # model -> asyncio.Lock
@@ -96,38 +81,13 @@ class RateLimiter:
         # (set by block_model after upstream 429)
         self._blocked_until: dict[str, float] = {}
 
-    def apply_live_limits(self, limits: dict[str, dict[str, int]], *, rpm_key: str, tpm_key: str) -> int:
-        """Install provider-reported limits, keyed by exact model id.
-
-        *limits* maps a model id to that model's limiter values (as the
-        provider names them).  A model missing either limiter keeps this
-        limiter's default for the missing one.  Returns how many models were
-        installed, so callers can log/report whether live limits are in play.
-        """
-        installed: dict[str, tuple[int, int]] = {}
-        for model, entry in limits.items():
-            rpm = entry.get(rpm_key, self.default_rpm)
-            tpm = entry.get(tpm_key, self.default_tpm)
-            if rpm > 0 and tpm > 0:
-                installed[model] = (rpm, tpm)
-
-        self.live_limits = installed
-        if installed:
-            LOGGER.info("%s: applied live rate limits for %d models", self.provider, len(installed))
-        return len(installed)
-
     def _limits_for(self, model: str) -> tuple[int, int]:
         """Return ``(rpm, tpm)`` for *model*.
 
-        Live provider-reported limits win when present: they are keyed by exact
-        model id (the provider enumerates every alias), so no prefix guessing is
-        needed.  Otherwise checks the static table for an exact match, then
-        longest-prefix match against the ``model_limits`` keys (handles date
-        suffixes like ``gpt-4o-2024-11-20`` → ``gpt-4o``).  Falls back to
-        defaults.
+        Checks the static table for an exact match, then longest-prefix match
+        against the ``model_limits`` keys (handles date suffixes like
+        ``gpt-4o-2024-11-20`` → ``gpt-4o``).  Falls back to defaults.
         """
-        if model in self.live_limits:
-            return self.live_limits[model]
         if model in self.model_limits:
             return self.model_limits[model]
         best_key: str | None = None
@@ -258,19 +218,6 @@ class RateLimiter:
         slot[1] = prompt_tokens
 
 
-# Tier-dependent Anthropic limits; override via env when the account tier changes.
-ANTHROPIC_RPM = _int_env("LLM_PROXY_ANTHROPIC_RPM", 50)
-ANTHROPIC_TPM = _int_env("LLM_PROXY_ANTHROPIC_TPM", 30_000)
-ANTHROPIC_MODEL_LIMITS: dict[str, tuple[int, int]] = {
-    "claude-opus": (ANTHROPIC_RPM, _int_env("LLM_PROXY_ANTHROPIC_OPUS_TPM", 500_000)),
-    "claude-sonnet": (ANTHROPIC_RPM, _int_env("LLM_PROXY_ANTHROPIC_SONNET_TPM", 30_000)),
-    "claude-haiku": (ANTHROPIC_RPM, _int_env("LLM_PROXY_ANTHROPIC_HAIKU_TPM", 50_000)),
-    # Fable is metered below the other families: 1.5M input tokens/min against
-    # their 5M, per the account's anthropic-ratelimit-* headers on 2026-09-16.
-    "claude-fable": (ANTHROPIC_RPM, _int_env("LLM_PROXY_ANTHROPIC_FABLE_TPM", 1_500_000)),
-}
-
-
 class GeminiRateLimiter(RateLimiter):
     def __init__(self) -> None:
         super().__init__("Gemini", default_rpm=RPM, default_tpm=TPM)
@@ -283,16 +230,6 @@ class OpenAIRateLimiter(RateLimiter):
             default_rpm=5_000,
             default_tpm=800_000,
             model_limits=OPENAI_MODEL_LIMITS,
-        )
-
-
-class AnthropicRateLimiter(RateLimiter):
-    def __init__(self) -> None:
-        super().__init__(
-            "Anthropic",
-            default_rpm=ANTHROPIC_RPM,
-            default_tpm=ANTHROPIC_TPM,
-            model_limits=ANTHROPIC_MODEL_LIMITS,
         )
 
 

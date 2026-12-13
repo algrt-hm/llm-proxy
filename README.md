@@ -11,10 +11,11 @@ It detects which of the following API keys are configured:
 - OPENROUTER_API_KEY
 - GEMINI_API_KEY (or GOOGLE_API_KEY)
 - CEREBRAS_API_KEY
-- ANTHROPIC_API_KEY
 - DEEPSEEK_API_KEY
 
-and enables the corresponding provider functionality.
+and enables the corresponding provider functionality. Anthropic needs no API key: its requests run
+through Claude Code on a Claude subscription, with a token saved from the trace viewer
+(see [Anthropic via Claude Code](#anthropic-via-claude-code-agent-sdk)).
 
 llm-proxy implements the OpenAI chat and embeddings APIs
 
@@ -37,21 +38,22 @@ works but is deprecated and logs a warning.
 If no prefix is provided, `LLM_PROXY_DEFAULT_PROVIDER` is used (defaults to `openai`).
 If the `model` field is omitted or empty, `LLM_PROXY_DEFAULT_MODEL` is used (defaults to `deepseek/deepseek-v4-pro`).
 
-Each provider needs an API key. Base URLs have built-in defaults and can be overridden via:
+Each provider except Anthropic needs an API key. Base URLs have built-in defaults and can be overridden via:
 - OPENAI_API_KEY / OPENAI_BASE_URL
 - OPENROUTER_API_KEY / OPENROUTER_BASE_URL
 - PERPLEXITY_API_KEY / PERPLEXITY_BASE_URL
 - GEMINI_API_KEY (or GOOGLE_API_KEY)
 - CEREBRAS_API_KEY / CEREBRAS_BASE_URL
-- ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL
 - DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL
+- Anthropic: a Claude Code subscription token, or CLAUDE_CODE_OAUTH_TOKEN as a fallback (see [below](#anthropic-via-claude-code-agent-sdk))
 
 The pass-throughs are not LLM providers and have their own variables (see their sections below):
 - BRAVE_API_KEY / BRAVE_API_KEY_2 / BRAVE_KEY_COOLDOWN_S / BRAVE_BASE_URL / BRAVE_TIMEOUT_S / BRAVE_RPS (Brave Search)
 - LLM_PROXY_REST_UPSTREAMS plus `<NAME>_BASE_URL` etc. per upstream (generic REST pass-through)
 
 Gemini requests are sent via the official `google-genai` Python SDK rather than OpenAI-compatible HTTP calls.
-`GEMINI_BASE_URL` is not used by the SDK path.
+`GEMINI_BASE_URL` is not used by the SDK path. Anthropic requests run through Claude Code via the
+Claude Agent SDK; [see below](#anthropic-via-claude-code-agent-sdk).
 
 Optional auth overrides are available per provider:
 - <PROVIDER>_AUTH_HEADER (default: Authorization)
@@ -103,7 +105,7 @@ export LLM_PROXY_DATABASE_URL=postgresql://postgres@localhost/llm-proxy
 make run
 ```
 
-`make run` sets `LLM_PROXY_RUN_ALT_POSTGRES=1`, which adds a startup check: the database URL must be valid and **every** provider's API key must be set. With a key missing it asks whether to continue when run in a terminal, and exits when run non-interactively (e.g. under systemd). Use `make run-sqlite`, or leave that variable unset, to start with only some providers configured.
+`make run` sets `LLM_PROXY_RUN_ALT_POSTGRES=1`, which adds a startup check: the database URL must be valid and **every** provider's API key must be set (Anthropic excepted: its token is saved from the trace viewer). With a key missing it asks whether to continue when run in a terminal, and exits when run non-interactively (e.g. under systemd). Use `make run-sqlite`, or leave that variable unset, to start with only some providers configured.
 
 ## Runtime environment variables
 
@@ -116,64 +118,95 @@ make run
 | `LLM_PROXY_DEFAULT_PROVIDER` | `openai` | Provider used when model has no prefix |
 | `LLM_PROXY_DEFAULT_MODEL` | `deepseek/deepseek-v4-pro` | Model (with optional provider prefix) used when `model` field is omitted or empty |
 | `OPENAI_PROMPT_CACHE_MODE` | — | `explicit` or `implicit`: added as `prompt_cache_options.mode` to OpenAI chat requests for GPT-5.6 and later that don't set it (older models reject the field). OpenAI's default, `implicit`, writes every prompt of 1,024+ tokens to its cache at 1.25× the input rate; `explicit` writes only up to breakpoints the client marks, so a client that marks none pays no cache-write charge. Set `explicit` when traffic rarely repeats a long prompt within 30 minutes. Unset: requests go as sent. |
-| `LLM_PROXY_TIMEOUT_S` | `900` | HTTP request timeout (seconds) |
+| `LLM_PROXY_TIMEOUT_S` | `900` | HTTP request timeout (seconds); also the longest a Claude Code run may take |
 | `LLM_PROXY_DB_URL` | `sqlite+aiosqlite:///./llmproxy.db` | SQLAlchemy database URL (SQLite 3.35+ and Postgres supported, e.g. `postgresql+asyncpg://user:pass@localhost/llmproxy`) |
 | `LLM_PROXY_RUN_ALT_POSTGRES` | off | Run the strict startup check (valid `LLM_PROXY_DB_URL` and every provider key set; see Getting started). Set by `make run` |
 | `LLM_PROXY_MAX_RETRIES` | `2` | Max retry attempts on transient upstream errors (429, 502, 503, 504) |
 | `LLM_PROXY_RETRY_BASE_DELAY_S` | `1.0` | Base backoff delay (seconds); baseline delay is `base * 2^attempt` (capped at 30s inside shared retry helper) |
 | `LLM_PROXY_MODELS_CACHE` | `./llmproxy_models.json` | Path to cached model lists (refreshed automatically after 24h in the background, or immediately via `GET /v1/models?refresh=true`) |
-| `ANTHROPIC_ADMIN_API_KEY` | _(unset)_ | Admin API key (`sk-ant-admin01-…`), tried only if `ANTHROPIC_API_KEY` is refused by the Admin API. Neither accepted → the static table below is used |
-| `LLM_PROXY_ANTHROPIC_LIMITS_CACHE` | `./llmproxy_anthropic_limits.json` | Path to cached Anthropic rate limits (re-fetches after 24h) |
+| `CLAUDE_CODE_OAUTH_TOKEN` | — | Claude subscription token (from `claude setup-token`) for `anthropic/` requests, used only when none is saved on the viewer's Claude Code page |
+| `CLAUDE_CODE_MAX_CONCURRENCY` | `2` | Most Claude Code processes running at once; further `anthropic/` requests wait |
+| `CLAUDE_CODE_CONFIG_DIR` | `./llmproxy_claude` | Claude Code's configuration directory (its `CLAUDE_CONFIG_DIR`), kept apart from `~/.claude` |
+| `CLAUDE_CODE_CLI_PATH` | bundled | A `claude` binary to run instead of the one bundled with the SDK. It must be 2.1.248 or later: older versions ignore the verbatim-prompt flag, so message text could trigger slash commands or `@path` file reads |
 | `LLM_PROXY_DATABASE_URL` | — | Postgres connection string used by the web frontend and `make run`/`make stats-postgres` (plain `postgresql://`, e.g. `postgresql://postgres@myhost/llm-proxy`) |
-| `LLM_PROXY_ANTHROPIC_RPM` | `50` | Anthropic client-side rate limiter: requests/minute (all models) |
-| `LLM_PROXY_ANTHROPIC_TPM` | `30000` | Anthropic limiter: input tokens/minute for model families without a specific override |
-| `LLM_PROXY_ANTHROPIC_OPUS_TPM` | `500000` | Anthropic limiter: input tokens/minute for `claude-opus*` models |
-| `LLM_PROXY_ANTHROPIC_SONNET_TPM` | `30000` | Anthropic limiter: input tokens/minute for `claude-sonnet*` models |
-| `LLM_PROXY_ANTHROPIC_HAIKU_TPM` | `50000` | Anthropic limiter: input tokens/minute for `claude-haiku*` models |
-| `LLM_PROXY_ANTHROPIC_FABLE_TPM` | `1500000` | Anthropic limiter: input tokens/minute for `claude-fable*` models |
 
-### Live Anthropic rate limits
+## Anthropic via Claude Code (Agent SDK)
 
-The five `LLM_PROXY_ANTHROPIC_*_TPM` values above are a **fallback**. At startup
-the proxy tries to read the account's real limits from
-[`GET /v1/organizations/rate_limits`](https://platform.claude.com/docs/en/manage-claude/rate-limits-api)
-and uses those instead, so the numbers can't drift out of date.
+`anthropic/<model>` chat requests don't go to the Anthropic API with an API key. Each one runs Claude Code through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) (`claude-agent-sdk`) and is billed to a Claude subscription instead of API credits. A request is the equivalent of:
 
-Keys are tried in order, and whether one works is settled by asking rather than
-by inspecting its prefix:
-
-1. `ANTHROPIC_API_KEY` — the variable Anthropic's own SDKs read for Admin API
-   calls. If your inference key is admin-capable, nothing else needs setting.
-2. `ANTHROPIC_ADMIN_API_KEY` — tried only if the first is refused (401/403).
-
-Only an auth refusal moves on to the next key; a network failure is not
-key-specific, so it stops there. Shape proves nothing about admin capability —
-a Claude Enterprise admin key is `sk-ant-api01-…`, and an organization-scoped
-personal or service-account key is accepted too — which is why no prefix check
-is applied.
-
-The response enumerates every model id and alias in each rate limit group, so
-lookup is an exact match — no prefix guessing. Models the API doesn't mention
-still resolve through the static prefix table.
-
-Two caveats worth knowing before you set it up:
-
-- This is an **Admin API** endpoint. It needs an Admin API key
-  (`sk-ant-admin01-…`) or an organization-scoped key; an ordinary `sk-ant-api…`
-  inference key returns 401, and the Admin API is unavailable to individual
-  (non-organization) accounts.
-- Only **org-level** limits are read. Workspace overrides live on a separate
-  endpoint and are not applied.
-
-Anything short of success (no key, 401/403, network failure, unparseable body)
-logs a warning and leaves the static table in charge — startup never fails over
-this. `GET /status` reports which is in effect:
-
-```json
-"anthropic_rate_limits": { "source": "admin_api", "models": 7 }
+```bash
+claude -p "<prompt>" --model <model> --system-prompt "<system, or empty>" --tools "" --max-turns 1
 ```
 
-`source` is `static_table` with `models: 0` when live limits aren't in use.
+The SDK's wheel bundles the Claude Code CLI (about 150 MB to download, 320 MB installed), so nothing else needs installing. `CLAUDE_CODE_CLI_PATH` points the proxy at another `claude` binary instead.
+
+### Authentication
+
+The CLI authenticates with a subscription token from `claude setup-token`:
+
+1. On a computer with a browser, run `claude setup-token`. It needs a Claude Pro or Max plan. Approve access in the browser; the token (`sk-ant-oat01-…`) prints in the terminal and lasts one year.
+2. Open the trace viewer's **Claude Code** page (`/claude-code`) and paste it. The token is stored in the `settings` table and the proxy re-reads it every 15 seconds, so no restart is needed. The page shows only the token's last four characters, and it refuses API keys.
+
+`CLAUDE_CODE_OAUTH_TOKEN` in the proxy's environment is a fallback for when no token is saved, for example under `make run-sqlite`, whose database the viewer can't reach. With neither, `anthropic/` requests answer `503`.
+
+The CLI would use an API key in preference to the subscription, so the proxy hands it `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and, when set, `ANTHROPIC_BASE_URL` as empty values. `ANTHROPIC_API_KEY` is no longer used for anything and can be removed from the environment.
+
+Like the proxy, the viewer has no login: anyone who can reach it can replace the token, though not read it.
+
+### What a request becomes
+
+- **System prompt:** `system` and `developer` messages become `--system-prompt`. Without them the system prompt is empty rather than Claude Code's. The CLI still sends a short preamble of its own, which a subscription token requires (about 500 input tokens), so the model may describe itself as Claude Code.
+- **Conversation:** the last message must be a user message, and it becomes the prompt. The CLI can't be handed a prior conversation, so earlier turns are flattened into a transcript in front of it (`[user]`, `[assistant]` and `[tool result]` blocks). Only text is sent; images and other parts are skipped with a warning.
+- **Isolation:** no built-in tools, one turn, no settings, hooks or `CLAUDE.md` from `~/.claude`, and no session transcripts. Message text is delivered verbatim, with no slash commands and no `@path` file mentions, so a chat message can't make the CLI read a file on the proxy host.
+- **Refused with `400`:** `tools`, `functions` and `n > 1`. Claude Code runs its own tool loop and can't hand tool calls back to the client.
+- **Ignored:** `temperature`, `top_p`, `stop`, `seed` and the penalties. The CLI has no options for them.
+- **Reasoning:** `reasoning_effort` (`minimal` counts as `low`, then `low` to `max`) or `reasoning.effort` sets `--effort`. `reasoning: {enabled: false}` turns thinking off, `{enabled: true, budget: N}` (or `max_tokens: N`) sets a thinking budget, and `{enabled: true}` asks for adaptive thinking, the same convention as the Gemini adapter. A model that doesn't take a setting answers `400`; Fable's thinking can't be switched off, for instance.
+- **Structured output:** `response_format` `json_schema` becomes `--json-schema`, and the message content is the JSON. `json_object` is structured output that accepts any object.
+- **Output limit:** `max_tokens` or `max_completion_tokens` becomes `CLAUDE_CODE_MAX_OUTPUT_TOKENS`. An answer that reaches it comes back with `finish_reason: "length"`. Claude Code continues a few times before stopping, so that text can be longer than the limit.
+- **Models:** any id Claude Code accepts, either a full id (`claude-fable-5-1`, `claude-opus-5`, `claude-haiku-4-5-20251001`) or an alias (`opus`, `sonnet`, `haiku`, `fable`, `opus[1m]`). `/v1/models/anthropic` lists models.dev's Anthropic models followed by the aliases, with no API key needed.
+
+### Responses
+
+Responses are OpenAI chat completions:
+
+- `model` is the model that answered, so an alias comes back resolved (`haiku` → `claude-haiku-5-5`).
+- `usage.prompt_tokens` includes cache reads and writes, which are split out in `prompt_tokens_details.cached_tokens` and `cache_write_tokens`.
+- Thinking tokens are in `completion_tokens_details.reasoning_tokens` and in `total_tokens`, but not in `completion_tokens`, so the viewer's Tok Think column shows them.
+- A top-level `claude_code` object carries the CLI's session id, `total_cost_usd` (the call's price at API rates), durations, the CLI version and `api_key_source` (`none` when the subscription token was used).
+
+The viewer's Est. Cost for anthropic is therefore the models.dev API price: what the subscription saved, not what was charged.
+
+Streaming (`stream: true`) sends text deltas as they arrive, thinking as `reasoning_content` deltas when the model shows any, and a final usage chunk when `stream_options.include_usage` is set. The proxy waits for the first text before answering, so a failure that comes first (a refused token, a usage limit, an unknown model) still gets a proper status code and can be retried. A failure after text has gone out ends the stream with an `error` event.
+
+### Limits, errors and retries
+
+| Condition | Response |
+|---|---|
+| No token saved | `503` |
+| Token refused (expired or revoked) | `502`, pointing at the Claude Code page |
+| Subscription usage limit reached | `429` with `Retry-After`: seconds until the window resets |
+| Unknown model, invalid request | The API's status (`404`, `400`) and message |
+| API overloaded or server error, CLI crash | `502`, after retries |
+| No result within `LLM_PROXY_TIMEOUT_S` | `504` |
+
+Server errors and crashes are retried like the HTTP providers' (`LLM_PROXY_MAX_RETRIES`, exponential backoff). A usage limit is retried only when its window resets within a minute. There is no client-side rate limiter for anthropic. Anthropic enforces the subscription's 5-hour and 7-day windows itself, and the latest utilisation the CLI reported is shown on the Claude Code page and in `/status`.
+
+Each request is a CLI process of a few hundred MB, so at most `CLAUDE_CODE_MAX_CONCURRENCY` (default 2) run at once and the rest wait their turn. The CLI keeps its configuration in `CLAUDE_CODE_CONFIG_DIR` (default `./llmproxy_claude`, gitignored), apart from `~/.claude`.
+
+`GET /status` reports `providers.anthropic` from the token, checked on every call, and a `claude_code` block:
+
+```json
+"claude_code": {
+  "token": {"saved": true, "source": "db", "masked": "sk-ant-oat01-…wxyz", "saved_at": "2026-12-13T12:46:43+00:00"},
+  "cli_version": "2.1.346", "cli_path": "bundled", "config_dir": "/home/mike/repos/llm-proxy/llmproxy_claude",
+  "max_concurrency": 2, "in_flight": 0, "waiting": 0, "api_key_source": "none",
+  "last_request": {"at": "…", "request_id": "…", "model": "claude-fable-5-1", "ok": true, "http_status": 200, "error": null},
+  "last_success_at": "…",
+  "rate_limit": {"status": "allowed", "type": "five_hour", "windows": {"five_hour": {"status": "allowed", "utilization": 0.05, "resets_at": "…"}}}
+}
+```
+
+Startup validation only checks that a token is there, because probing it would spend subscription usage on every restart. The last request's outcome shows whether it works.
 
 ## Brave Search pass-through
 
@@ -325,6 +358,7 @@ Per-upstream settings (`<NAME>` is the upper-cased name):
 - HTTP providers: when upstream sends a `Retry-After` header it is respected as-is (plus jitter, uncapped — the server knows its own rate-limit window); otherwise exponential backoff with jitter is used.
 - Gemini SDK (non-streaming chat + embeddings): retries are exception-driven and now parse retry hints from SDK error text (for example `Please retry in 53s` or `retryDelay: '53s'`). When present, the proxy waits at least that hinted duration before retrying.
 - Gemini streaming requests are not retried.
+- Anthropic (Claude Code): failed runs are retried on server errors, overload and CLI crashes, and on a usage limit only when it resets within a minute; see [Limits, errors and retries](#limits-errors-and-retries).
 
 ## Response caching
 
@@ -334,7 +368,7 @@ Per-upstream settings (`<NAME>` is the upper-cased name):
 - Disable cache lookup for a specific request with `cache: false` in the request body.
 - Invalid `cache` values return `400` (expected boolean-like value).
 - Streaming responses are not served from cache (the `stream` flag is part of the cache key, so streaming and non-streaming requests never collide).
-- Degenerate chat completions (all choices have null or empty content) are not served from cache, preventing cache poisoning from flaky provider responses.
+- Degenerate chat completions (every choice has null or empty content and no tool calls) are not served from cache, preventing cache poisoning from flaky provider responses. A tool-calling turn (empty content, `tool_calls` beside it) is a real answer and is served, so an agent's repeated run replays turn by turn.
 - Cache hits (both response and idempotency) are logged to a `cache_hits` table for observability.
 - There is deliberately no TTL: identical requests are served from cache indefinitely (use `cache: false` to bypass).
 
@@ -343,7 +377,6 @@ Per-upstream settings (`<NAME>` is the upper-cased name):
 - Send an `Idempotency-Key` header (max 256 chars) on `POST /v1/chat/completions` (non-streaming) or `POST /v1/embeddings` for retry safety: repeating a request with the same key returns the stored response (`x-idempotency: cached` header) instead of hitting the provider again.
 - Keys are scoped to `(key, provider, model)`, and only successful (2xx) responses are replayed.
 - Reusing a key with a **different request payload** returns `409 Conflict` (Stripe-style) rather than silently serving the previous response. The check compares the request fingerprint (`cache_key`) stored on the trace; traces recorded before fingerprints existed are served without the check.
-- Anthropic fingerprints are computed from the payload as sent upstream (i.e. including the injected prompt-caching `cache_control` breakpoints), matching what is recorded in traces.
 
 ## Streaming
 
@@ -351,6 +384,7 @@ Per-upstream settings (`<NAME>` is the upper-cased name):
 - As chunks pass through, the proxy incrementally parses SSE data lines to extract the assistant text and usage metadata — no buffering of the full raw response in memory.
 - After the stream completes, a structured `chat.completion` trace (same shape as non-streaming responses, including token usage) is recorded to the database.
 - Gemini streaming uses the Google GenAI SDK and builds OpenAI-compatible SSE chunks on the fly.
+- Anthropic streaming builds OpenAI-compatible SSE chunks from Claude Code's stream events, and waits for the first text before answering so an early failure keeps its status code.
 - Trace writes are shielded from client disconnects via `asyncio.shield`, so a client dropping mid-stream does not lose the trace.
 
 ## Formatting, linting and tests
@@ -405,7 +439,6 @@ The environment file is plain `KEY=value` lines, for example:
 LLM_PROXY_PORT=6969
 LLM_PROXY_DB_URL=postgresql+asyncpg://postgres@dbhost/llm-proxy
 OPENAI_API_KEY=sk-...
-ANTHROPIC_API_KEY=sk-ant-...
 BRAVE_API_KEY=...
 BRAVE_API_KEY_2=...
 BRAVE_RPS=50
@@ -429,7 +462,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now llm-proxy
 ```
 
-To deploy a new version: `git pull` in the checkout, then `systemctl --user restart llm-proxy`.
+To deploy a new version: `git pull` in the checkout, then `systemctl --user restart llm-proxy`. When the pull changes dependencies, run `uv sync` first, so the service doesn't download them while starting (`claude-agent-sdk` alone is about 150 MB).
 
 Useful commands:
 
@@ -457,7 +490,7 @@ Note: when the service is running it holds port `6969`, so stop it first (`syste
 - `make ping-providers-all` (same, with the cheap default models set in the makefile: `CHEAP_<PROVIDER>_MODEL`)
 - Optional for both, and for `make validate-keys`: `LLM_PROXY_TEST_PROVIDERS` (comma-separated subset), `LLM_PROXY_TEST_TIMEOUT_S` (default 60 for the ping, 30 for validation). `LLM_PROXY_TEST_FORCE_ALL=1` runs a provider even when its key is not set locally.
 - Ping targets use `LLM_PROXY_BASE_URL=http://localhost:6969` and the ping script normalizes local base URLs to port `6969`.
-- `make validate-keys` (direct upstream key validation; free/read-only endpoints)
+- `make validate-keys` (direct upstream key validation; free/read-only endpoints). For anthropic it reports whether a Claude Code token is saved in the database at `LLM_PROXY_DB_URL`, or set in `CLAUDE_CODE_OAUTH_TOKEN`.
 - On server startup, llm-proxy runs the same free/read-only key validation logic as `make validate-keys` and caches results in-memory for the lifetime of the process.
 
 ## Web frontend
@@ -496,18 +529,18 @@ pm2 save
 - `pm2 save` writes the process list that `pm2 resurrect` restores, which is what brings the viewer back after a reboot (run `pm2 resurrect` from `pm2 startup`, or from a systemd unit).
 - After pulling a change to `web/`: `npm ci && npm run build && pm2 restart llm-proxy-web`, with the variable exported.
 
-Pages: Dashboard (`/`), Traces (`/traces` — split-pane with inline detail), Latency (`/latency` — one scatter plot per provider/model, or per endpoint for a REST upstream (its paths are grouped by first segment, so every TfL `Journey/...` request is one plot): a dot per request over time, with lines at the 50th, 75th, 90th, 95th and 99th percentiles, computed in Postgres; log or linear scale, click a dot to open its trace), Cache Hits (`/cache-hits` — split-pane with inline detail).
+Pages: Dashboard (`/`), Traces (`/traces` — split-pane with inline detail), Latency (`/latency` — one scatter plot per provider/model, or per endpoint for a REST upstream (its paths are grouped by first segment, so every TfL `Journey/...` request is one plot): a dot per request over time, with lines at the 50th, 75th, 90th, 95th and 99th percentiles, computed in Postgres; log or linear scale, click a dot to open its trace), Cache Hits (`/cache-hits` — split-pane with inline detail), Claude Code (`/claude-code` — save or remove the subscription token for `anthropic/` requests, and see the proxy's last Claude Code request and usage-limit utilisation). The Claude Code page is the viewer's only write: it stores the token in the `settings` table, which the proxy creates at startup.
 
 The dashboard's By Provider / Model table has one row per provider and requested model (Model (in)), with Model (out) the model the responses most often report (e.g. `gpt-5-nano` → `gpt-5-nano-2025-08-07`); a REST upstream is a single row. Its Est. Cost column, and the cost-by-provider chart, are in USD and come from one of:
 
-- **As charged:** the cost OpenRouter and Perplexity report in each response (`usage.cost`). A row is marked partial when some of its successful calls didn't report one.
+- **As charged:** the cost OpenRouter and Perplexity report in each response (`usage.cost`). Anthropic requests run on the Claude subscription, so they are estimated at API rates below: the cost the subscription covered. A row is marked partial when some of its successful calls didn't report one.
 - **Estimated:** token counts × per-token prices from [models.dev](https://models.dev/api.json?type=all), with cache reads and writes at their own rates and no long-context tiers. The viewer fetches the price list server-side (5 s timeout), keeps it for 24 h, and on failure keeps the previous copy and waits 5 minutes before retrying; with no copy at all, these costs show `—`. So the `llm-proxy-web` process needs outbound access to models.dev. Models models.dev doesn't price are filled in from `LOCAL_PRICES` in `web/src/lib/pricing.ts`.
 - **Per call:** Brave, at its plan price per successful call (search, including `llm/context`, $0.005); the monthly free credit isn't deducted.
 - **Free:** the REST upstreams in `FREE_REST_UPSTREAMS` (`web/src/lib/pricing.ts`) show $0; any other REST upstream shows `—`.
 
 ## Database & observability
 
-Every request and response is recorded in full in the `traces` table. Database access goes through SQLAlchemy, so the backend can be SQLite (the default) or Postgres; set it with `LLM_PROXY_DB_URL`.
+Every request and response is recorded in full in the `traces` table. A small `settings` table holds the Claude Code token (written by the trace viewer) and the status the proxy reports back after each Claude Code run. Database access goes through SQLAlchemy, so the backend can be SQLite (the default) or Postgres; set it with `LLM_PROXY_DB_URL`.
 
 - `make stats-sqlite` (per-model trace counts, token usage, cache hit rates)
 - `make stats-postgres` (same stats from `LLM_PROXY_DATABASE_URL`)
@@ -535,33 +568,35 @@ Token counts for LLM traces come from the `usage` object in the response. Brave 
 ├─ tests/
 │  ├─ __init__.py
 │  ├─ conftest.py           # Stands a whitespace tokenizer in for tiktoken, so tests stay offline
-│  ├─ test_anthropic_limits.py # Live Anthropic rate limits: Admin API parsing, pagination, key fallback, caching
+│  ├─ test_claude_code.py   # anthropic via Claude Code: prompt flattening, options, outcomes, retries, streaming, concurrency, settings
 │  ├─ test_brave.py         # Brave pass-through: forwarding, validation, tracing, retries, pacing, timeouts
 │  ├─ test_gemini.py        # Gemini config builder tests (thinking/reasoning)
 │  ├─ test_ratelimit.py     # Rate limiter tests (RPM/TPM, per-model limits, prefix matching, eviction, retry integration)
 │  ├─ test_retry.py         # Retry delay parsing tests (Retry-After + Gemini SDK retry hints)
 │  ├─ test_tokens.py        # Pass-through token counting: request/response text, degradation
-│  ├─ test_response_cache.py # Response cache, idempotency cross-endpoint rejection, empty input validation, degenerate response rejection tests
+│  ├─ test_response_cache.py # Response cache, idempotency cross-endpoint rejection, empty input validation, degenerate response rejection, tool-call turns replayed
 │  ├─ test_openai_prompt_cache.py # OPENAI_PROMPT_CACHE_MODE: GPT-5.6+ gate, injection rules, body sent upstream
 │  ├─ test_rest.py          # Generic REST pass-through: forwarding, key injection, TTL cache, retries by method, status
 │  ├─ test_payload_passthrough.py  # Schema extra-field passthrough + URL builder tests
 │  └─ test_main_preflight.py # Preflight checks: --require-db-url, DB URL validation, missing API keys
 ├─ llmproxy/
 │  ├─ __init__.py           # Package version
-│  ├─ anthropic_limits.py   # Reads live Anthropic rate limits from the Admin API + disk caching
 │  ├─ app.py                # FastAPI app, routing, proxy logic (chat + embeddings), compatibility endpoints, streaming SSE parse
 │  ├─ brave.py              # Brave Search pass-through (/brave/res/v1/{path}) + per-second pacer
-│  ├─ constants.py          # Package name, Anthropic API version, validation timeout
-│  ├─ db.py                 # SQLAlchemy async engine + trace/cache_hits tables + DB URL redaction
+│  ├─ claude_code.py        # anthropic transport: Claude Agent SDK (Claude Code CLI) with a subscription token
+│  ├─ constants.py          # Package name, validation timeout
+│  ├─ db.py                 # SQLAlchemy async engine + traces/cache_hits/settings tables + DB URL redaction
 │  ├─ errors.py             # The proxy's own error envelope, shared by every route
 │  ├─ gemini.py             # Gemini SDK adapter (chat + embeddings) + OpenAI response mapping
 │  ├─ libraries.md          # Library reference notes (httpx.AsyncClient)
-│  ├─ models.py             # Concurrent per-provider model listing, models.dev enrichment + disk caching
+│  ├─ messages.py           # Text extraction from OpenAI message content (shared by the SDK adapters)
+│  ├─ models.py             # Concurrent per-provider model listing (anthropic: models.dev + Claude Code aliases), models.dev enrichment + disk caching
 │  ├─ openai.py             # OpenAI response/chunk builders (chat completion, stream chunk, done chunk, embedding response, usage mapping)
 │  ├─ providers.py          # Provider parsing, default model, auth config, base URL + endpoint URL builders (chat + embeddings)
-│  ├─ ratelimit.py          # Client-side rate limiter (sliding window, RPM + TPM, per-model limits, live limits, stale eviction)
+│  ├─ ratelimit.py          # Client-side rate limiter (sliding window, RPM + TPM, per-model limits, stale eviction)
 │  ├─ rest.py               # Generic REST pass-through (/rest/{name}/{path}) with opt-in TTL cache
 │  ├─ retry.py              # Retry config, Retry-After parsing, Gemini retry-hint parsing, backoff delay
+│  ├─ settings.py           # Key/value settings table shared with the trace viewer (Claude Code token + status)
 │  ├─ schemas.py            # Pydantic request models (ChatCompletionRequest, EmbeddingRequest; model optional, extra=allow)
 │  ├─ tokens.py             # tiktoken counts for the pass-throughs (traces.tok_in / tok_out)
 │  ├─ tracing.py            # Trace persistence (asyncio.shield), cache-hit logging, idempotency + response-cache + REST TTL-cache lookup
@@ -571,7 +606,8 @@ Token counts for LLM traces come from the `usage` object in the response. Brave 
    ├─ package.json           # Frontend deps (next, react, tailwindcss, pg)
    ├─ next.config.ts         # Next.js config
    ├─ src/lib/db.ts          # Shared Postgres pool (pg.Pool, LLM_PROXY_DATABASE_URL)
-   ├─ src/app/               # Pages: dashboard (/), traces (split-pane), latency (scatter per model), cache hits (split-pane)
+   ├─ src/app/               # Pages: dashboard (/), traces (split-pane), latency (scatter per model), cache hits (split-pane), Claude Code token + status
    ├─ src/app/api/traces/    # API routes querying Postgres directly
+   ├─ src/app/api/claude-code/ # GET/PUT/DELETE the Claude Code token in the settings table
    └─ src/components/        # Nav, JsonTree, BarChart, LatencyScatter, TraceTable, CacheHitDetailPanel, filters, badges
 ```

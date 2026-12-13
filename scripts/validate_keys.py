@@ -38,6 +38,10 @@ def _providers_to_test() -> list[str]:
 def _should_test_provider(name: str) -> bool:
     if _bool_env("LLM_PROXY_TEST_FORCE_ALL"):
         return True
+    if name == "anthropic":
+        # Claude Code token, read from the settings table at LLM_PROXY_DB_URL
+        # (or CLAUDE_CODE_OAUTH_TOKEN); validate_provider reports whether it's there.
+        return True
     if name == "gemini":
         return bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
     return bool(os.getenv(f"{name.upper()}_API_KEY"))
@@ -62,7 +66,7 @@ async def _run() -> int:
                 continue
 
             config = get_provider_config(provider)
-            if not config.api_key:
+            if provider != "anthropic" and not config.api_key:
                 print(f"[SKIP] {provider}: no configured API key after provider config lookup")
                 skipped += 1
                 continue

@@ -5,6 +5,7 @@ from google import genai
 from google.genai import types
 
 from .constants import PACKAGE_NAME
+from .messages import content_to_text
 
 LOGGER = logging.getLogger(PACKAGE_NAME)
 
@@ -17,37 +18,6 @@ _ROLE_MAP = {
 }
 
 
-def _content_to_text(content: Any) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for part in content:
-            if isinstance(part, str):
-                parts.append(part)
-                continue
-            if isinstance(part, dict):
-                if part.get("type") == "text" and "text" in part:
-                    parts.append(str(part["text"]))
-                    continue
-                if "text" in part:
-                    parts.append(str(part["text"]))
-                    continue
-                # Skip unsupported multimodal parts (image_url, etc.)
-                LOGGER.warning(
-                    "Skipping unsupported content part type: %s",
-                    part.get("type", "unknown"),
-                )
-                continue
-            LOGGER.warning("Skipping non-text content part: %s", type(part).__name__)
-        if parts:
-            return "\n".join(p for p in parts if p)
-        return ""
-    return str(content)
-
-
 def build_gemini_contents(
     messages: list[dict[str, Any]],
 ) -> tuple[str | None, list[types.Content]]:
@@ -58,13 +28,13 @@ def build_gemini_contents(
         role = message.get("role")
         content = message.get("content")
         if role == "system":
-            text = _content_to_text(content)
+            text = content_to_text(content)
             if text:
                 system_parts.append(text)
             continue
 
         gemini_role = _ROLE_MAP.get(role, "user")
-        text = _content_to_text(content)
+        text = content_to_text(content)
         if not text:
             continue
         contents.append(types.Content(role=gemini_role, parts=[types.Part.from_text(text=text)]))

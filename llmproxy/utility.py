@@ -6,10 +6,15 @@ from .validation import ProviderStatus
 LOGGER = logging.getLogger(PACKAGE_NAME)
 
 
+def _unconfigured(status: ProviderStatus) -> bool:
+    """True for "no API key configured" and anthropic's "no Claude Code OAuth token saved" details."""
+    return not status.ok and status.detail.startswith("no ")
+
+
 def log_validation_results(results: dict[str, ProviderStatus]) -> None:
     valid = [n for n, s in results.items() if s.ok]
-    invalid = [n for n, s in results.items() if not s.ok and s.detail != "no API key configured"]
-    unconfigured = [n for n, s in results.items() if s.detail == "no API key configured"]
+    invalid = [n for n, s in results.items() if not s.ok and not _unconfigured(s)]
+    unconfigured = [n for n, s in results.items() if _unconfigured(s)]
 
     if valid:
         LOGGER.info("Valid providers: %s", ", ".join(valid))

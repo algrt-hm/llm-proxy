@@ -56,6 +56,16 @@ class CacheHit(Base):
     request_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class Setting(Base):
+    """Key/value settings shared with the web dashboard (which writes some of them)."""
+
+    __tablename__ = "settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 engine = create_async_engine(DB_URL, echo=False, future=True)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 

@@ -9,7 +9,8 @@ from google import genai
 from pydantic import BaseModel, ConfigDict
 from yarl import URL
 
-from .constants import ANTHROPIC_VERSION, PACKAGE_NAME, VALIDATION_TIMEOUT_S
+from . import claude_code
+from .constants import PACKAGE_NAME, VALIDATION_TIMEOUT_S
 from .providers import PROVIDERS, ProviderConfig, build_auth, get_provider_config
 
 LOGGER = logging.getLogger(PACKAGE_NAME)
@@ -76,7 +77,7 @@ async def _validate_http(
     path: str,
     extra_headers: dict[str, str] | None = None,
 ) -> ProviderStatus:
-    """Used for both OpenRouter and Anthropic, which have similar auth and model listing endpoints
+    """Used by the HTTP providers, which have similar auth and model listing endpoints
 
     Args:
         client (httpx.AsyncClient): HTTP client to use for request
@@ -152,6 +153,11 @@ async def validate_provider(
         ProviderStatus: instantiation
     """
 
+    # Anthropic runs through Claude Code with a subscription token, not an API key.
+    if provider_name == claude_code.PROVIDER:
+        ok, detail = await claude_code.provider_check()
+        return ProviderStatus(ok=ok, detail=detail)
+
     config = get_provider_config(provider_name)
 
     if not config.api_key:
@@ -165,21 +171,9 @@ async def validate_provider(
     if provider_name == "perplexity":
         return await _validate_perplexity(client, config)
 
-    # Below used for both OpenRouter and Anthropic, which have similar auth and model listing endpoints
+    # OpenRouter has a key endpoint; the others list models
     path = "auth/key" if provider_name == "openrouter" else "models"
-
-    # Extra headers needed for Anthropic, which requires both the version and API key
-    extra_headers = (
-        {
-            "anthropic-version": ANTHROPIC_VERSION,
-            "x-api-key": config.api_key,
-        }
-        if provider_name == "anthropic"
-        else None
-    )
-
-    # OpenRouter and Anthropic
-    return await _validate_http(client, config, path, extra_headers)
+    return await _validate_http(client, config, path)
 
 
 async def validate_all_providers() -> dict[str, ProviderStatus]:

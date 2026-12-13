@@ -8,6 +8,7 @@ const links = [
   { href: "/traces", label: "Traces" },
   { href: "/latency", label: "Latency" },
   { href: "/cache-hits", label: "Cache Hits" },
+  { href: "/claude-code", label: "Claude Code" },
 ];
 
 export default function Nav() {

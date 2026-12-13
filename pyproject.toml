@@ -16,6 +16,8 @@ dependencies = [
     "asyncpg>=0.31.0",
     "yarl>=1.23.0",
     "tiktoken>=0.14.0",
+    "claude-agent-sdk>=0.2.193",
+    "anyio>=4",
 ]
 
 [dependency-groups]

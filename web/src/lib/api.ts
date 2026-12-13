@@ -1,5 +1,6 @@
 import type {
   CacheHitItem,
+  ClaudeCodeInfo,
   CacheHitStatsResponse,
   LatencyResponse,
   PaginatedResponse,
@@ -87,4 +88,33 @@ export async function fetchCacheHitStats(params: {
   const res = await fetch(`${BASE}/cache-hits/stats${qs(params)}`);
   if (!res.ok) return null;
   return res.json();
+}
+
+// --- Claude Code (settings shared with the proxy) ---
+
+const CLAUDE_CODE = "/api/claude-code";
+
+/** The response, or `{ error }` with the server's message. */
+async function claudeCodeResult(res: Response): Promise<ClaudeCodeInfo | { error: string }> {
+  const body = await res.json().catch(() => null);
+  if (!res.ok) return { error: body?.error ?? `Request failed (${res.status})` };
+  return body as ClaudeCodeInfo;
+}
+
+export async function fetchClaudeCode(): Promise<ClaudeCodeInfo | { error: string }> {
+  return claudeCodeResult(await fetch(CLAUDE_CODE, { cache: "no-store" }));
+}
+
+export async function saveClaudeCodeToken(token: string): Promise<ClaudeCodeInfo | { error: string }> {
+  return claudeCodeResult(
+    await fetch(CLAUDE_CODE, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    })
+  );
+}
+
+export async function deleteClaudeCodeToken(): Promise<ClaudeCodeInfo | { error: string }> {
+  return claudeCodeResult(await fetch(CLAUDE_CODE, { method: "DELETE" }));
 }

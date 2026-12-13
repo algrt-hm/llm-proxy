@@ -11,7 +11,7 @@ import anyio
 import httpx
 from google import genai
 
-from .constants import ANTHROPIC_VERSION, PACKAGE_NAME
+from .constants import PACKAGE_NAME
 from .providers import PROVIDERS, ProviderConfig, build_auth, get_provider_config
 
 LOGGER = logging.getLogger(PACKAGE_NAME)
@@ -37,6 +37,11 @@ PERPLEXITY_MODELS: ModelList = [
     {"id": "sonar-pro", "object": "model"},
     {"id": "sonar-reasoning-pro", "object": "model"},
 ]
+
+# anthropic runs through Claude Code, which has no model-listing call and needs
+# no API key: its list is models.dev's Anthropic models plus the CLI's aliases.
+ANTHROPIC = "anthropic"
+CLAUDE_CODE_ALIASES = ("default", "fable", "opus", "sonnet", "haiku", "opus[1m]", "sonnet[1m]")
 
 
 def _unix_to_iso(ts: int | float | None) -> str | None:
@@ -116,44 +121,30 @@ async def _fetch_openai_format(
     return sorted(models, key=lambda m: m["id"])
 
 
-async def _fetch_anthropic(
-    client: httpx.AsyncClient,
-    config: ProviderConfig,
-) -> ModelList:
-    url = f"{config.base_url.rstrip('/')}/models"
-    headers, params = build_auth(config)
-    headers["anthropic-version"] = ANTHROPIC_VERSION
-    headers["x-api-key"] = config.api_key
-
+def anthropic_models(models_dev: dict) -> ModelList:
+    """models.dev's Anthropic models, then the Claude Code aliases (``opus``, ``sonnet[1m]``...)."""
+    provider_models = (models_dev.get(_MODELS_DEV_PROVIDERS[ANTHROPIC]) or {}).get("models")
     models: ModelList = []
-    after_id: str | None = None
-
-    while True:
-        req_params = dict(params)
-        if after_id:
-            req_params["after_id"] = after_id
-
-        response = await client.get(url, headers=headers or None, params=req_params or None)
-        response.raise_for_status()
-        body = response.json()
-        for item in body.get("data", []):
+    if isinstance(provider_models, dict):
+        for model_id, info in provider_models.items():
+            info = info if isinstance(info, dict) else {}
             models.append(
                 _model_entry(
-                    item["id"],
-                    display_name=item.get("display_name"),
-                    created=item.get("created_at"),
+                    model_id,
+                    display_name=info.get("name"),
+                    created=info.get("release_date"),
+                    status=info.get("status"),
                 )
             )
-
-        if body.get("has_more") and body.get("last_id"):
-            after_id = body["last_id"]
-        else:
-            break
-
-    return sorted(models, key=lambda m: m["id"])
+    models.sort(key=lambda m: m["id"])
+    models.extend(_model_entry(alias, display_name="Claude Code alias") for alias in CLAUDE_CODE_ALIASES)
+    return models
 
 
 async def fetch_models(name: str, client: httpx.AsyncClient) -> ModelList:
+    if name == ANTHROPIC:
+        return anthropic_models(await _fetch_models_dev(client))
+
     config = get_provider_config(name)
     if not config.api_key:
         return []
@@ -166,9 +157,6 @@ async def fetch_models(name: str, client: httpx.AsyncClient) -> ModelList:
 
     if not config.base_url:
         return []
-
-    if name == "anthropic":
-        return await _fetch_anthropic(client, config)
 
     if name == "openrouter":
         return await _fetch_openai_format(client, config, parser=_parse_openrouter_model)
@@ -249,11 +237,11 @@ def _enrich_models(
 async def fetch_all_models(providers: Collection[str] | None = None) -> dict[str, ModelList]:
     target_providers = PROVIDERS if providers is None else tuple(p for p in PROVIDERS if p in providers)
     async with httpx.AsyncClient(timeout=FETCH_TIMEOUT_S) as client:
-        # Determine which providers have keys configured.
+        # Determine which providers have keys configured (anthropic needs none).
         names: list[str] = []
         for name in target_providers:
             config = get_provider_config(name)
-            if not config.api_key:
+            if name != ANTHROPIC and not config.api_key:
                 LOGGER.info("Skipping model fetch for %s (no API key)", name)
                 continue
             names.append(name)
@@ -268,15 +256,20 @@ async def fetch_all_models(providers: Collection[str] | None = None) -> dict[str
                 return name, []
 
         # Fetch selected providers (+ models.dev if any selected provider uses it) concurrently.
-        provider_tasks = [_safe_fetch(n) for n in names]
+        # anthropic's list is built from models.dev afterwards rather than fetched.
+        provider_tasks = [_safe_fetch(n) for n in names if n != ANTHROPIC]
         if any(n in _MODELS_DEV_PROVIDERS for n in names):
             all_results = await asyncio.gather(*provider_tasks, _fetch_models_dev(client))
             models_dev = all_results[-1]
-            results: dict[str, ModelList] = dict(all_results[:-1])
+            fetched: dict[str, ModelList] = dict(all_results[:-1])
         else:
             all_results = await asyncio.gather(*provider_tasks)
             models_dev = {}
-            results = dict(all_results)
+            fetched = dict(all_results)
+        if ANTHROPIC in names:
+            fetched[ANTHROPIC] = anthropic_models(models_dev)
+            LOGGER.info("Listed %d models for %s (models.dev + Claude Code aliases)", len(fetched[ANTHROPIC]), ANTHROPIC)
+        results: dict[str, ModelList] = {n: fetched[n] for n in names}
 
         lookup = _build_context_lookup(models_dev)
         _enrich_models(results, lookup)

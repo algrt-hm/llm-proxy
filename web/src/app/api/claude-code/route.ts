@@ -1,0 +1,103 @@
+import { NextResponse } from "next/server";
+import pool from "@/lib/db";
+
+// Settings shared with the proxy (llmproxy/claude_code.py): the dashboard
+// writes the token, the proxy writes its status after every Claude Code run.
+const TOKEN_KEY = "claude_code.oauth_token";
+const STATUS_KEY = "claude_code.status";
+const MAX_TOKEN_LENGTH = 1000;
+
+export const dynamic = "force-dynamic";
+
+/** Enough of a token to recognise it: `sk-ant-oat01-…abcd` (same as the proxy). */
+function mask(token: string): string {
+  if (token.length <= 24) return `…${token.slice(-4)}`;
+  return `${token.slice(0, 13)}…${token.slice(-4)}`;
+}
+
+/** The proxy creates the settings table at startup; before that, say so. */
+function tableMissing(err: unknown): NextResponse | null {
+  if ((err as { code?: string } | null)?.code !== "42P01") return null;
+  return NextResponse.json(
+    { error: "The settings table doesn't exist yet: start the updated proxy once, then try again." },
+    { status: 503 }
+  );
+}
+
+function badRequest(message: string): NextResponse {
+  return NextResponse.json({ error: message }, { status: 400 });
+}
+
+async function info(): Promise<NextResponse> {
+  const { rows } = await pool.query(
+    "SELECT key, value, updated_at FROM settings WHERE key = ANY($1)",
+    [[TOKEN_KEY, STATUS_KEY]]
+  );
+  const token = rows.find((r) => r.key === TOKEN_KEY);
+  const statusRow = rows.find((r) => r.key === STATUS_KEY);
+  let status = null;
+  try {
+    status = statusRow ? JSON.parse(statusRow.value) : null;
+  } catch {
+    status = null;
+  }
+  const value = typeof token?.value === "string" ? token.value.trim() : "";
+  return NextResponse.json({
+    token: value
+      ? { saved: true, masked: mask(value), saved_at: token.updated_at }
+      : { saved: false, masked: null, saved_at: null },
+    status,
+  });
+}
+
+export async function GET() {
+  try {
+    return await info();
+  } catch (err) {
+    const missing = tableMissing(err);
+    if (missing) return missing;
+    throw err;
+  }
+}
+
+export async function PUT(request: Request) {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return badRequest("Expected a JSON body: {\"token\": \"…\"}");
+  }
+  const raw = (body as { token?: unknown } | null)?.token;
+  const token = typeof raw === "string" ? raw.trim() : "";
+  if (!token) return badRequest("Paste the token printed by `claude setup-token`.");
+  if (/\s/.test(token)) return badRequest("The token must be a single line with no spaces.");
+  if (token.length > MAX_TOKEN_LENGTH) return badRequest("That is too long to be a Claude Code token.");
+  if (token.startsWith("sk-ant-api") || token.startsWith("sk-ant-admin")) {
+    return badRequest(
+      "That is an API key. Run `claude setup-token` for a subscription token (sk-ant-oat01-…)."
+    );
+  }
+  try {
+    await pool.query(
+      `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+      [TOKEN_KEY, token]
+    );
+    return await info();
+  } catch (err) {
+    const missing = tableMissing(err);
+    if (missing) return missing;
+    throw err;
+  }
+}
+
+export async function DELETE() {
+  try {
+    await pool.query("DELETE FROM settings WHERE key = $1", [TOKEN_KEY]);
+    return await info();
+  } catch (err) {
+    const missing = tableMissing(err);
+    if (missing) return missing;
+    throw err;
+  }
+}

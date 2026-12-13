@@ -24,7 +24,7 @@ wheels/
 .env
 llmproxy_models.json
 llmproxy_validation.json
-llmproxy_anthropic_limits.json
+llmproxy_claude/
 llm-proxy-alt.log
 
 # Next.js frontend

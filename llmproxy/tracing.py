@@ -235,6 +235,21 @@ async def lookup_rest_cache(*, provider: str, model: str, request_payload: objec
         return None
 
 
+def _is_degenerate_choice(choice: object) -> bool:
+    """True for a choice that answered nothing: no text, no tool calls, no function call.
+
+    A tool-calling turn has empty or null content with the calls beside it, so
+    it is a real answer: an agent's tool turns must replay from the cache too,
+    or every later turn (whose request carries the calls' ids) misses as well.
+    """
+    if not isinstance(choice, dict):
+        return True
+    message = choice.get("message") or {}
+    if message.get("content") not in (None, ""):
+        return False
+    return not message.get("tool_calls") and not message.get("function_call")
+
+
 async def lookup_response_cache(*, provider: str, model: str, request_payload: object) -> Trace | None:
     cache_key = _build_cache_key(
         provider=provider,
@@ -273,10 +288,10 @@ async def lookup_response_cache(*, provider: str, model: str, request_payload: o
             if isinstance(payload, dict) and "raw" in payload:
                 return None
 
-            # Reject degenerate chat completions with null/empty content.
+            # Reject degenerate chat completions: every choice empty, with no tool calls either.
             if isinstance(payload, dict) and "choices" in payload:
                 choices = payload.get("choices") or []
-                if choices and all((c.get("message") or {}).get("content") in (None, "") for c in choices):
+                if choices and all(_is_degenerate_choice(c) for c in choices):
                     return None
 
             return trace

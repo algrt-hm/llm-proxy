@@ -60,6 +60,10 @@ def _missing_required_env_vars_for_alt_postgres() -> list[str]:
 def _missing_provider_api_keys() -> list[str]:
     missing: list[str] = []
     for provider in PROVIDERS:
+        if provider == "anthropic":
+            # Claude Code subscription token, saved from the dashboard (in the
+            # database), with CLAUDE_CODE_OAUTH_TOKEN as an optional fallback.
+            continue
         if provider == "gemini":
             if _env_value("GEMINI_API_KEY") or _env_value("GOOGLE_API_KEY"):
                 continue

@@ -8,9 +8,16 @@ def build_openai_response(
     request_id: str,
     model: str,
     text: str,
-    usage: dict[str, int] | None,
+    usage: dict[str, Any] | None,
     created: int | None = None,
+    finish_reason: str = "stop",
+    reasoning_content: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Build a ``chat.completion``; *extra* adds top-level fields (provider-specific metadata)."""
+    message: dict[str, Any] = {"role": "assistant", "content": text}
+    if reasoning_content:
+        message["reasoning_content"] = reasoning_content
     payload: dict[str, Any] = {
         "id": request_id,
         "object": "chat.completion",
@@ -19,13 +26,15 @@ def build_openai_response(
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
+                "message": message,
+                "finish_reason": finish_reason,
             }
         ],
     }
     if usage:
         payload["usage"] = usage
+    if extra:
+        payload.update(extra)
     return payload
 
 
@@ -49,6 +58,25 @@ def build_openai_stream_chunk(
                 "finish_reason": finish_reason,
             }
         ],
+    }
+    return f"data: {json.dumps(payload, ensure_ascii=True)}\n\n".encode()
+
+
+def build_openai_usage_chunk(
+    *,
+    request_id: str,
+    model: str,
+    usage: dict[str, Any],
+    created: int,
+) -> bytes:
+    """The final chunk OpenAI sends when ``stream_options.include_usage`` is true: no choices, just usage."""
+    payload = {
+        "id": request_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [],
+        "usage": usage,
     }
     return f"data: {json.dumps(payload, ensure_ascii=True)}\n\n".encode()
 

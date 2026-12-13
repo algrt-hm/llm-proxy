@@ -59,7 +59,7 @@ export default function StatsTable({ stats }: StatsTableProps) {
             </th>
             <th
               className="py-2 pr-3 font-medium text-right"
-              title="USD. OpenRouter, Perplexity: as charged. Brave: plan price per call. Free REST APIs: $0. Others: token counts × models.dev base rates (no long-context tiers)"
+              title="USD. OpenRouter, Perplexity: as charged. Brave: plan price per call. Free REST APIs: $0. Others: token counts × models.dev base rates (no long-context tiers); for Anthropic, which runs on the Claude subscription via Claude Code, that is the API price the subscription covered"
             >
               Est. Cost
             </th>

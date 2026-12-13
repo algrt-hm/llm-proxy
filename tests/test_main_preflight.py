@@ -48,7 +48,17 @@ def test_missing_provider_api_keys_uses_google_api_key_for_gemini(monkeypatch):
     monkeypatch.setenv("GOOGLE_API_KEY", "x")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("CEREBRAS_API_KEY", "x")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "x")
+
+    assert main._missing_provider_api_keys() == []
+
+
+def test_missing_provider_api_keys_does_not_require_anthropic_key(monkeypatch):
+    """anthropic runs through Claude Code with a token saved on the dashboard."""
+    for key in ("OPENAI", "OPENROUTER", "PERPLEXITY", "GEMINI", "CEREBRAS", "DEEPSEEK"):
+        monkeypatch.setenv(f"{key}_API_KEY", "x")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
 
     assert main._missing_provider_api_keys() == []
 

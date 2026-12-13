@@ -1,0 +1,876 @@
+"""anthropic via Claude Code (llmproxy/claude_code.py): request translation, outcomes, the chat handler, settings."""
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+import pytest_asyncio
+from claude_agent_sdk import (
+    AssistantMessage,
+    CLINotFoundError,
+    RateLimitEvent,
+    RateLimitInfo,
+    ResultError,
+    ResultMessage,
+    StreamEvent,
+    SystemMessage,
+    TextBlock,
+    ThinkingBlock,
+)
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from starlette.requests import Request
+
+import llmproxy.app as app_module
+import llmproxy.claude_code as cc
+import llmproxy.models as models_module
+import llmproxy.settings as settings_module
+from llmproxy.db import Base
+from llmproxy.schemas import ChatCompletionRequest
+from llmproxy.validation import validate_provider
+
+MODEL = "claude-haiku-4-5-20251001"
+TOKEN = "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz-0123456789"
+
+
+# --- Fakes ---------------------------------------------------------------------
+
+
+def _init(api_key_source: str = "none") -> SystemMessage:
+    return SystemMessage(subtype="init", data={"apiKeySource": api_key_source, "claude_code_version": "2.1.346", "model": MODEL})
+
+
+def _assistant(text: str | None = None, *, thinking: str | None = None, model: str = MODEL, error: str | None = None) -> AssistantMessage:
+    content = []
+    if thinking is not None:
+        content.append(ThinkingBlock(thinking=thinking, signature="sig"))
+    if text is not None:
+        content.append(TextBlock(text=text))
+    return AssistantMessage(content=content, model=model, error=error)
+
+
+def _usage(input_tokens=100, output_tokens=40, cache_read=10, cache_write=5, thinking=30) -> dict:
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_write,
+        "output_tokens_details": {"thinking_tokens": thinking},
+    }
+
+
+def _result(
+    result: str | None = "ok",
+    *,
+    is_error: bool = False,
+    api_error_status: int | None = None,
+    terminal_reason: str = "completed",
+    subtype: str = "success",
+    stop_reason: str | None = "end_turn",
+    structured_output=None,
+    usage: dict | None = None,
+) -> ResultMessage:
+    return ResultMessage(
+        subtype=subtype,
+        duration_ms=10,
+        duration_api_ms=8,
+        is_error=is_error,
+        num_turns=1,
+        session_id="session-1",
+        stop_reason=stop_reason,
+        total_cost_usd=0.0012,
+        usage=_usage() if usage is None else usage,
+        result=result,
+        structured_output=structured_output,
+        api_error_status=api_error_status,
+        terminal_reason=terminal_reason,
+    )
+
+
+def _rate_limit(status: str = "allowed", resets_in: float = 3600.0) -> RateLimitEvent:
+    resets_at = int(time.time() + resets_in)
+    info = RateLimitInfo(
+        status=status,
+        resets_at=resets_at,
+        rate_limit_type="five_hour",
+        raw={"unifiedWindows": {"five_hour": {"status": status, "utilization": 0.42, "resetsAt": resets_at}}},
+    )
+    return RateLimitEvent(rate_limit_info=info, uuid="u", session_id="session-1")
+
+
+def _event(event: dict) -> StreamEvent:
+    return StreamEvent(uuid="u", session_id="session-1", event=event)
+
+
+def _text_delta(text: str) -> StreamEvent:
+    return _event({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+
+
+def _success_run(text: str = "ok") -> list:
+    return [_init(), _assistant(text), _rate_limit(), _result(text)]
+
+
+class FakeCLI:
+    """Stands in for ``claude_code.run_query``: each call plays the next scripted run.
+
+    A run is a list of messages; an exception in it is raised at that point.
+    """
+
+    def __init__(self, *runs: list) -> None:
+        self.runs = list(runs)
+        self.calls: list[tuple[str, object]] = []
+
+    async def __call__(self, prompt, options):
+        self.calls.append((prompt, options))
+        for item in self.runs.pop(0):
+            if isinstance(item, BaseException):
+                raise item
+            if callable(item):
+                await item()
+                continue
+            yield item
+
+
+async def _receive() -> dict:
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+
+def _request(path: str = "/v1/chat/completions") -> Request:
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [],
+        "client": ("testclient", 1),
+        "server": ("testserver", 80),
+        "app": SimpleNamespace(state=SimpleNamespace(http_client=None)),
+    }
+    return Request(scope, receive=_receive)
+
+
+async def _chat(stream: bool = False, model: str = f"anthropic/{MODEL}", **body):
+    body.setdefault("messages", [{"role": "user", "content": "hi"}])
+    payload = ChatCompletionRequest(model=model, stream=stream, cache=False, **body)
+    return await app_module.chat_completions(_request(), payload)
+
+
+async def _sse(response) -> list:
+    """The SSE ``data:`` payloads of a streaming response, decoded (``[DONE]`` kept as a string)."""
+    events = []
+    async for chunk in response.body_iterator:
+        text = chunk.decode() if isinstance(chunk, bytes) else chunk
+        for line in text.split("\n"):
+            if line.startswith("data: "):
+                data = line[len("data: ") :]
+                events.append(data if data == "[DONE]" else json.loads(data))
+    return events
+
+
+@pytest.fixture
+def store(monkeypatch):
+    """An in-memory settings store in place of the database."""
+    values: dict[str, str] = {}
+
+    async def fake_get_cached(key, *, ttl_s):  # noqa: ARG001
+        return settings_module.SettingValue(values[key], None) if key in values else None
+
+    async def fake_get_setting(key):
+        return settings_module.SettingValue(values[key], None) if key in values else None
+
+    async def fake_set_setting(key, value):
+        values[key] = value
+
+    monkeypatch.setattr(cc, "get_cached", fake_get_cached)
+    monkeypatch.setattr(cc, "get_setting", fake_get_setting)
+    monkeypatch.setattr(cc, "set_setting", fake_set_setting)
+    return values
+
+
+@pytest.fixture
+def traces(monkeypatch):
+    recorded: list[dict] = []
+
+    async def fake_record_trace(**kwargs):
+        recorded.append(kwargs)
+
+    monkeypatch.setattr(cc, "record_trace", fake_record_trace)
+    monkeypatch.setattr(app_module, "record_trace", fake_record_trace)
+    return recorded
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path, store, traces):  # noqa: ARG001
+    """A token in the environment, a temporary config dir, fresh adapter state, no real sleeps."""
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+    monkeypatch.setenv("CLAUDE_CODE_CONFIG_DIR", str(tmp_path / "claude"))
+    for name in ("CLAUDE_CODE_CLI_PATH", "CLAUDE_CODE_MAX_CONCURRENCY", "LLM_PROXY_TIMEOUT_S", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cc, "_concurrency", cc._Concurrency())
+    monkeypatch.setattr(cc, "_status", {})
+    waits: list[tuple[int, int]] = []
+
+    async def fake_wait_before_retry(attempt, failure, model):  # noqa: ARG001
+        waits.append((attempt, failure.http_status))
+
+    monkeypatch.setattr(cc, "_wait_before_retry", fake_wait_before_retry)
+    return SimpleNamespace(tmp_path=tmp_path, waits=waits, store=store, traces=traces)
+
+
+def _install(monkeypatch, *runs: list) -> FakeCLI:
+    fake = FakeCLI(*runs)
+    monkeypatch.setattr(cc, "run_query", fake)
+    return fake
+
+
+# --- Prompt building -------------------------------------------------------------
+
+
+def test_single_user_message_is_the_prompt():
+    prompt = cc.build_prompt([{"role": "user", "content": "Hello"}])
+    assert prompt == cc.Prompt(system=None, text="Hello")
+
+
+def test_system_and_developer_messages_become_the_system_prompt():
+    prompt = cc.build_prompt(
+        [
+            {"role": "system", "content": "Be terse."},
+            {"role": "developer", "content": [{"type": "text", "text": "Answer in French."}]},
+            {"role": "user", "content": "Hello"},
+        ]
+    )
+    assert prompt.system == "Be terse.\n\nAnswer in French."
+    assert prompt.text == "Hello"
+
+
+def test_earlier_turns_are_flattened_into_a_transcript():
+    prompt = cc.build_prompt(
+        [
+            {"role": "user", "content": "My name is Ada."},
+            {"role": "assistant", "content": "Hi Ada."},
+            {"role": "tool", "content": "42", "tool_call_id": "t1"},
+            {"role": "user", "content": "What is my name?"},
+        ]
+    )
+    assert prompt.text == (
+        f"{cc.TRANSCRIPT_INTRO}\n\n<conversation>\n[user]\nMy name is Ada.\n\n[assistant]\nHi Ada.\n\n[tool result]\n42\n</conversation>\n\n"
+        "[user]\nWhat is my name?"
+    )
+
+
+def test_image_parts_are_skipped():
+    prompt = cc.build_prompt(
+        [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}, {"type": "text", "text": "Describe it"}]}]
+    )
+    assert prompt.text == "Describe it"
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [],
+        [{"role": "system", "content": "only a system prompt"}],
+        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "prefill"}],
+        [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}],
+    ],
+)
+def test_prompt_must_end_with_a_user_message(messages):
+    with pytest.raises(cc.RequestError):
+        cc.build_prompt(messages)
+
+
+# --- Options -------------------------------------------------------------------
+
+
+def test_build_query_matches_the_plain_cli_call(env):
+    prompt, options = cc.build_query({"messages": [{"role": "user", "content": "hi"}]}, model=MODEL, stream=False, token=TOKEN)
+    assert prompt == "hi"
+    assert options.model == MODEL
+    assert options.system_prompt is None  # --system-prompt ""
+    assert options.tools == []
+    assert options.max_turns == 1
+    assert options.setting_sources == []
+    assert options.verbatim_prompts is True
+    assert options.extra_args == {"no-session-persistence": None}
+    assert options.include_partial_messages is False
+    assert options.effort is None and options.thinking is None and options.output_format is None
+    assert options.cli_path is None
+    workdir = env.tmp_path / "claude" / "cwd"
+    assert options.cwd == str(workdir) and workdir.is_dir()
+
+
+def test_env_carries_the_token_and_hides_the_proxy_credentials(env, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-real")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")
+    _, options = cc.build_query({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 512}, model=MODEL, stream=True, token=TOKEN)
+    assert options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+    assert options.env["ANTHROPIC_API_KEY"] == ""
+    assert options.env["ANTHROPIC_AUTH_TOKEN"] == ""
+    assert options.env["ANTHROPIC_BASE_URL"] == ""
+    assert options.env["CLAUDE_CONFIG_DIR"] == str(env.tmp_path / "claude")
+    assert options.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    assert options.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "512"
+    assert options.include_partial_messages is True
+
+
+def test_base_url_left_alone_when_unset(env):
+    env_vars = cc.build_env(TOKEN)
+    assert "ANTHROPIC_BASE_URL" not in env_vars
+    assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in env_vars
+
+
+def test_cli_path_override(env, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_CLI_PATH", "/usr/local/bin/claude")
+    _, options = cc.build_query({"messages": [{"role": "user", "content": "hi"}]}, model=MODEL, stream=False, token=TOKEN)
+    assert options.cli_path == "/usr/local/bin/claude"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"reasoning_effort": "minimal"}, "low"),
+        ({"reasoning_effort": "XHIGH"}, "xhigh"),
+        ({"reasoning": {"effort": "max"}}, "max"),
+        ({}, None),
+    ],
+)
+def test_effort_mapping(payload, expected):
+    assert cc._effort(payload) == expected
+
+
+def test_unknown_effort_is_rejected():
+    with pytest.raises(cc.RequestError):
+        cc._effort({"reasoning_effort": "extreme"})
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "expected"),
+    [
+        ({"enabled": False}, {"type": "disabled"}),
+        ({"enabled": True, "budget": 4096}, {"type": "enabled", "budget_tokens": 4096}),
+        ({"max_tokens": 2048}, {"type": "enabled", "budget_tokens": 2048}),
+        ({"enabled": True}, {"type": "adaptive"}),
+        ({"effort": "high"}, None),
+        (None, None),
+    ],
+)
+def test_thinking_mapping(reasoning, expected):
+    assert cc._thinking({"reasoning": reasoning} if reasoning is not None else {}) == expected
+
+
+def test_response_format_mapping():
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+    assert cc._output_format({"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}}) == {
+        "type": "json_schema",
+        "schema": schema,
+    }
+    assert cc._output_format({"response_format": {"type": "json_object"}}) == {"type": "json_schema", "schema": {"type": "object"}}
+    assert cc._output_format({"response_format": {"type": "text"}}) is None
+    assert cc._output_format({}) is None
+    with pytest.raises(cc.RequestError):
+        cc._output_format({"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}})
+    with pytest.raises(cc.RequestError):
+        cc._output_format({"response_format": {"type": "grammar"}})
+
+
+@pytest.mark.parametrize("payload", [{"tools": [{"type": "function", "function": {"name": "f"}}]}, {"functions": [{"name": "f"}]}, {"n": 2}])
+def test_unsupported_requests_are_rejected(payload):
+    with pytest.raises(cc.RequestError):
+        cc.check_supported(payload)
+
+
+def test_sampling_parameters_are_ignored():
+    cc.check_supported({"temperature": 0.2, "top_p": 0.9, "stop": ["x"], "seed": 1, "tool_choice": "none", "n": 1})
+
+
+# --- Usage and outcomes ------------------------------------------------------------
+
+
+def test_usage_in_the_dashboard_shape():
+    assert cc.usage_to_openai(_usage(input_tokens=100, output_tokens=40, cache_read=10, cache_write=5, thinking=30)) == {
+        "prompt_tokens": 115,
+        "completion_tokens": 10,
+        "total_tokens": 155,
+        "prompt_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 5},
+        "completion_tokens_details": {"reasoning_tokens": 30},
+    }
+    assert cc.usage_to_openai(None) is None
+
+
+def _outcome(*messages, exception=None) -> cc.Outcome:
+    outcome = cc.Outcome()
+    for message in messages:
+        outcome.absorb(message)
+    outcome.exception = exception
+    return outcome
+
+
+def test_classify_success_and_truncation():
+    assert cc.classify(_outcome(_init(), _assistant("ok"), _result("ok"))) is None
+    truncated = _outcome(
+        _assistant("first part"),
+        _assistant("API Error: Claude's response exceeded the 20 output token maximum.", model=cc.SYNTHETIC_MODEL, error="max_output_tokens"),
+        _result("API Error: ...", is_error=True, terminal_reason="api_error", stop_reason="stop_sequence"),
+    )
+    assert cc.classify(truncated) is None
+    assert cc.is_truncated(truncated)
+    assert cc.finish_reason(truncated) == "length"
+    assert cc.answer_text(truncated) == "first part"
+
+
+def test_classify_auth_failure():
+    failure = cc.classify(
+        _outcome(
+            _assistant("Failed to authenticate. API Error: 401", model=cc.SYNTHETIC_MODEL, error="authentication_failed"),
+            _result(
+                "Failed to authenticate. API Error: 401 OAuth access token is invalid.",
+                is_error=True,
+                api_error_status=401,
+                terminal_reason="api_error",
+            ),
+        )
+    )
+    assert failure.http_status == 502
+    assert "dashboard" in failure.message
+    assert not failure.retryable
+
+
+def test_classify_rate_limit_far_and_near():
+    now = time.time()
+    far = cc.classify(
+        _outcome(_rate_limit("rejected", resets_in=3600), _result("limit reached", is_error=True, api_error_status=429, terminal_reason="api_error")),
+        now=now,
+    )
+    assert far.http_status == 429 and not far.retryable and 3500 < far.retry_after <= 3600
+    near = cc.classify(
+        _outcome(_rate_limit("rejected", resets_in=20), _result("limit reached", is_error=True, api_error_status=429, terminal_reason="api_error")),
+        now=now,
+    )
+    assert near.http_status == 429 and near.retryable
+
+
+def test_classify_client_errors_pass_through():
+    failure = cc.classify(
+        _outcome(
+            _assistant("There's an issue with the selected model", model=cc.SYNTHETIC_MODEL),
+            _result("There's an issue with the selected model (x).", is_error=True, api_error_status=404, terminal_reason="api_error"),
+        )
+    )
+    assert failure.http_status == 404 and not failure.retryable
+    assert failure.message == "Claude Code: There's an issue with the selected model (x)."
+
+
+def test_classify_server_errors_are_retryable_but_agent_errors_are_not():
+    overloaded = cc.classify(_outcome(_result("Overloaded", is_error=True, api_error_status=529, terminal_reason="api_error")))
+    assert overloaded.http_status == 502 and overloaded.retryable
+    max_turns = cc.classify(_outcome(_result(None, is_error=True, subtype="error_max_turns", terminal_reason="max_turns")))
+    assert max_turns.http_status == 502 and not max_turns.retryable
+
+
+def test_classify_exceptions_without_a_result():
+    assert cc.classify(_outcome(exception=TimeoutError())).http_status == 504
+    not_found = cc.classify(_outcome(exception=CLINotFoundError("Claude Code not found")))
+    assert not_found.http_status == 502 and not not_found.retryable
+    crashed = cc.classify(_outcome(exception=RuntimeError("boom")))
+    assert crashed.http_status == 502 and crashed.retryable and "boom" in crashed.detail
+
+
+# --- Non-streaming requests ----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_chat_completion(env, monkeypatch):
+    fake = _install(monkeypatch, [_init(), _assistant("Hello there", thinking=""), _rate_limit(), _result("Hello there")])
+    response = await _chat(messages=[{"role": "system", "content": "Be nice."}, {"role": "user", "content": "hi"}])
+    body = json.loads(response.body)
+
+    assert response.status_code == 200
+    assert body["object"] == "chat.completion"
+    assert body["model"] == MODEL
+    assert body["choices"][0]["message"] == {"role": "assistant", "content": "Hello there"}
+    assert body["choices"][0]["finish_reason"] == "stop"
+    assert body["usage"]["prompt_tokens"] == 115
+    assert body["claude_code"]["api_key_source"] == "none"
+    assert body["claude_code"]["total_cost_usd"] == 0.0012
+    prompt, options = fake.calls[0]
+    assert prompt == "hi" and options.system_prompt == "Be nice."
+
+    trace = env.traces[-1]
+    assert trace["provider"] == "anthropic" and trace["model"] == MODEL and trace["status_code"] == 200
+    assert trace["response_payload"]["choices"][0]["message"]["content"] == "Hello there"
+    saved = json.loads(env.store[cc.STATUS_KEY])
+    assert saved["last_request"]["ok"] is True
+    assert saved["api_key_source"] == "none"
+    assert saved["rate_limit"]["windows"]["five_hour"]["utilization"] == 0.42
+
+
+@pytest.mark.asyncio
+async def test_structured_output_is_the_content(env, monkeypatch):
+    _install(
+        monkeypatch,
+        [_init(), _assistant("Paris it is."), _result('{"city":"Paris"}', structured_output={"city": "Paris"}, stop_reason="tool_use")],
+    )
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+    response = await _chat(response_format={"type": "json_schema", "json_schema": {"name": "c", "schema": schema}})
+    body = json.loads(response.body)
+    assert json.loads(body["choices"][0]["message"]["content"]) == {"city": "Paris"}
+    assert body["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_retries_server_errors(env, monkeypatch):
+    overloaded = [_init(), _result("Overloaded", is_error=True, api_error_status=529, terminal_reason="api_error"), ResultError("error result")]
+    fake = _install(monkeypatch, overloaded, _success_run("second time lucky"))
+    response = await _chat()
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["choices"][0]["message"]["content"] == "second time lucky"
+    assert len(fake.calls) == 2
+    assert env.waits == [(0, 502)]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_far_off_is_not_retried(env, monkeypatch):
+    limited = [
+        _init(),
+        _rate_limit("rejected", resets_in=7200),
+        _result("You've hit your limit", is_error=True, api_error_status=429, terminal_reason="api_error"),
+    ]
+    fake = _install(monkeypatch, limited)
+    response = await _chat()
+
+    assert response.status_code == 429
+    assert 7100 <= int(response.headers["retry-after"]) <= 7200
+    assert len(fake.calls) == 1
+    assert env.traces[-1]["status_code"] == 429
+    assert json.loads(env.store[cc.STATUS_KEY])["rate_limit"]["status"] == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_points_at_the_dashboard(env, monkeypatch):
+    auth = [
+        _init(),
+        _assistant("Failed to authenticate.", model=cc.SYNTHETIC_MODEL, error="authentication_failed"),
+        _result("Failed to authenticate. API Error: 401", is_error=True, api_error_status=401, terminal_reason="api_error"),
+        ResultError("error result"),
+    ]
+    fake = _install(monkeypatch, auth)
+    response = await _chat()
+    body = json.loads(response.body)
+
+    assert response.status_code == 502
+    assert "Claude Code page" in body["error"]["message"]
+    assert len(fake.calls) == 1
+    assert env.traces[-1]["status_code"] == 401
+
+
+@pytest.mark.asyncio
+async def test_cli_crash_is_retried_then_reported(env, monkeypatch):
+    fake = _install(monkeypatch, [RuntimeError("boom")], [RuntimeError("boom")], [RuntimeError("boom")])
+    response = await _chat()
+
+    assert response.status_code == 502
+    assert len(fake.calls) == cc.MAX_RETRIES + 1
+    assert "boom" in env.traces[-1]["error"]
+    assert env.traces[-1]["status_code"] is None
+
+
+@pytest.mark.asyncio
+async def test_timeout(env, monkeypatch):
+    monkeypatch.setenv("LLM_PROXY_TIMEOUT_S", "0.05")
+
+    async def hang():
+        await asyncio.Event().wait()
+
+    _install(monkeypatch, [_init(), hang])
+    response = await _chat()
+    assert response.status_code == 504
+
+
+@pytest.mark.asyncio
+async def test_tools_are_rejected_before_running_the_cli(env, monkeypatch):
+    fake = _install(monkeypatch)
+    response = await _chat(tools=[{"type": "function", "function": {"name": "f", "parameters": {}}}])
+
+    assert response.status_code == 400
+    assert fake.calls == []
+    assert env.traces[-1]["status_code"] == 400
+
+
+@pytest.mark.asyncio
+async def test_no_token_is_503(env, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+    fake = _install(monkeypatch)
+    response = await _chat()
+
+    assert response.status_code == 503
+    assert fake.calls == []
+    assert env.traces[-1]["error"] == cc.NO_TOKEN_DETAIL
+
+
+@pytest.mark.asyncio
+async def test_saved_token_wins_over_env(env, monkeypatch):
+    env.store[cc.TOKEN_KEY] = "sk-ant-oat01-saved-on-the-dashboard-000000000000"
+    fake = _install(monkeypatch, _success_run())
+    await _chat()
+    assert fake.calls[0][1].env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-saved-on-the-dashboard-000000000000"
+    token = await cc.get_token()
+    assert token.source == "db" and token.masked == "sk-ant-oat01-…0000"
+
+
+@pytest.mark.asyncio
+async def test_embeddings_are_rejected(env):
+    from llmproxy.schemas import EmbeddingRequest
+
+    response = await app_module.embeddings(_request("/v1/embeddings"), EmbeddingRequest(model=f"anthropic/{MODEL}", input="hi", cache=False))
+    assert response.status_code == 400
+    assert "no embeddings" in json.loads(response.body)["error"]["message"]
+
+
+# --- Streaming -------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_streaming(env, monkeypatch):
+    run = [
+        _init(),
+        _event({"type": "message_start", "message": {"model": MODEL, "usage": {}}}),
+        _event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Let me think."}}),
+        _text_delta("Hel"),
+        _text_delta("lo"),
+        _event({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+        _assistant("Hello", thinking="Let me think."),
+        _rate_limit(),
+        _result("Hello"),
+    ]
+    _install(monkeypatch, run)
+    response = await _chat(stream=True, stream_options={"include_usage": True})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = await _sse(response)
+
+    deltas = [e["choices"][0]["delta"] for e in events[:-1] if isinstance(e, dict) and e["choices"]]
+    assert deltas[0] == {"role": "assistant", "reasoning_content": "Let me think."}
+    assert deltas[1] == {"content": "Hel"} and deltas[2] == {"content": "lo"}
+    assert events[-3]["choices"][0]["finish_reason"] == "stop"
+    assert events[-2]["choices"] == [] and events[-2]["usage"]["total_tokens"] == 155
+    assert events[-1] == "[DONE]"
+
+    trace = env.traces[-1]
+    assert trace["status_code"] == 200
+    assert trace["response_payload"]["choices"][0]["message"] == {"role": "assistant", "content": "Hello", "reasoning_content": "Let me think."}
+
+
+@pytest.mark.asyncio
+async def test_streaming_failure_before_content_is_a_proper_error(env, monkeypatch):
+    bad_model = [
+        _init(),
+        _assistant("There's an issue with the selected model", model=cc.SYNTHETIC_MODEL),
+        _result("There's an issue with the selected model (x).", is_error=True, api_error_status=404, terminal_reason="api_error"),
+        ResultError("error result"),
+    ]
+    _install(monkeypatch, bad_model)
+    response = await _chat(stream=True)
+
+    assert response.status_code == 404
+    assert "selected model" in json.loads(response.body)["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_streaming_failure_before_content_is_retried(env, monkeypatch):
+    overloaded = [_init(), _result("Overloaded", is_error=True, api_error_status=529, terminal_reason="api_error")]
+    fake = _install(monkeypatch, overloaded, [_init(), _text_delta("ok"), _assistant("ok"), _result("ok")])
+    response = await _chat(stream=True)
+    events = await _sse(response)
+
+    assert len(fake.calls) == 2
+    assert events[0]["choices"][0]["delta"] == {"role": "assistant", "content": "ok"}
+    assert events[-1] == "[DONE]"
+
+
+@pytest.mark.asyncio
+async def test_streaming_failure_mid_stream_ends_with_an_error_event(env, monkeypatch):
+    _install(monkeypatch, [_init(), _text_delta("partial"), RuntimeError("connection lost")])
+    response = await _chat(stream=True)
+    events = await _sse(response)
+
+    assert events[0]["choices"][0]["delta"]["content"] == "partial"
+    assert events[-1]["error"]["message"] == "Claude Code request failed"
+    assert "[DONE]" not in events
+    assert env.traces[-1]["status_code"] is None
+    assert "connection lost" in env.traces[-1]["error"]
+
+
+@pytest.mark.asyncio
+async def test_streaming_structured_output_sends_only_the_json(env, monkeypatch):
+    run = [
+        _init(),
+        _text_delta("The capital is Paris."),
+        _assistant("The capital is Paris."),
+        _result('{"city":"Paris"}', structured_output={"city": "Paris"}, stop_reason="tool_use"),
+    ]
+    _install(monkeypatch, run)
+    response = await _chat(stream=True, response_format={"type": "json_object"})
+    events = await _sse(response)
+
+    contents = [e["choices"][0]["delta"].get("content") for e in events if isinstance(e, dict) and e["choices"]]
+    assert [c for c in contents if c] == ['{"city": "Paris"}']
+
+
+# --- Concurrency -----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_concurrency_limit(env, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_MAX_CONCURRENCY", "1")
+    release = asyncio.Event()
+    started: list[int] = []
+
+    async def first_blocks():
+        started.append(1)
+        await release.wait()
+
+    async def second_runs():
+        started.append(2)
+
+    _install(monkeypatch, [_init(), first_blocks, *_success_run()[1:]], [_init(), second_runs, *_success_run()[1:]])
+    first = asyncio.create_task(_chat())
+    second = asyncio.create_task(_chat())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert started == [1]
+    assert cc._concurrency.in_flight == 1 and cc._concurrency.waiting == 1
+
+    release.set()
+    responses = await asyncio.gather(first, second)
+    assert [r.status_code for r in responses] == [200, 200]
+    assert started == [1, 2]
+    assert cc._concurrency.in_flight == 0
+
+
+# --- Status, validation, models -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_status_and_validation(env, monkeypatch):
+    _install(monkeypatch, _success_run())
+    await _chat()
+
+    request = _request("/status")
+    request.app.state.provider_status = {}
+    status = await app_module.provider_status(request)
+    assert status["providers"]["anthropic"]["ok"] is True
+    assert status["claude_code"]["token"] == {"saved": True, "source": "env", "masked": "sk-ant-oat01-…6789", "saved_at": None}
+    assert status["claude_code"]["last_request"]["http_status"] == 200
+    assert "anthropic_rate_limits" not in status
+
+    async with httpx.AsyncClient() as client:
+        assert (await validate_provider("anthropic", client)).ok
+        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+        result = await validate_provider("anthropic", client)
+    assert not result.ok and result.detail.startswith("no Claude Code OAuth token")
+
+
+@pytest.mark.asyncio
+async def test_startup_reloads_the_saved_status(env):
+    env.store[cc.STATUS_KEY] = json.dumps({"last_success_at": "2026-12-01T00:00:00+00:00", "claude_code_version": "2.1.300"})
+    await cc.startup()
+    assert cc._status["last_success_at"] == "2026-12-01T00:00:00+00:00"
+    assert cc.cli_version() == "2.1.300"
+    assert (env.tmp_path / "claude" / "cwd").is_dir()
+
+
+def test_anthropic_models_from_models_dev():
+    models_dev = {
+        "anthropic": {
+            "models": {
+                "claude-sonnet-5": {"name": "Claude Sonnet 5", "release_date": "2026-06-29", "limit": {"context": 1_000_000, "output": 128_000}},
+                "claude-opus-4-5": {"name": "Claude Opus 4.5", "status": "deprecated"},
+            }
+        }
+    }
+    models = models_module.anthropic_models(models_dev)
+    ids = [m["id"] for m in models]
+    assert ids[:2] == ["claude-opus-4-5", "claude-sonnet-5"]
+    assert ids[2:] == list(models_module.CLAUDE_CODE_ALIASES)
+    assert models[0]["status"] == "deprecated"
+    assert models_module.anthropic_models({})[0]["id"] == "default"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_models_need_no_api_key(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    models_module.get_provider_config.cache_clear()
+
+    async def fake_models_dev(client):  # noqa: ARG001
+        return {"anthropic": {"models": {"claude-fable-5-1": {"name": "Claude Fable 5.1", "limit": {"context": 1_000_000, "output": 128_000}}}}}
+
+    monkeypatch.setattr(models_module, "_fetch_models_dev", fake_models_dev)
+    try:
+        results = await models_module.fetch_all_models(providers=("anthropic",))
+    finally:
+        models_module.get_provider_config.cache_clear()
+    fable = results["anthropic"][0]
+    assert fable["id"] == "claude-fable-5-1"
+    assert fable["context_length"] == 1_000_000 and fable["max_output_tokens"] == 128_000
+    assert "opus[1m]" in [m["id"] for m in results["anthropic"]]
+
+
+# --- Settings (real SQLite) ---------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def settings_db(monkeypatch):
+    engine = create_async_engine("sqlite+aiosqlite://", echo=False)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    monkeypatch.setattr(settings_module, "SessionLocal", session_factory)
+    settings_module.clear_cache()
+    yield session_factory
+    settings_module.clear_cache()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_settings_round_trip(settings_db):  # noqa: ARG001
+    assert await settings_module.get_setting("k") is None
+    await settings_module.set_setting("k", "one")
+    await settings_module.set_setting("k", "two")  # upsert
+    saved = await settings_module.get_setting("k")
+    assert saved.value == "two" and saved.updated_at.tzinfo is not None
+    await settings_module.delete_setting("k")
+    assert await settings_module.get_setting("k") is None
+
+
+@pytest.mark.asyncio
+async def test_get_cached_reuses_and_survives_failures(settings_db, monkeypatch):  # noqa: ARG001
+    await settings_module.set_setting("k", "v1")
+    assert (await settings_module.get_cached("k", ttl_s=60)).value == "v1"
+    async with settings_db() as session:  # changed behind the cache's back
+        row = await session.get(settings_module.Setting, "k")
+        row.value = "v2"
+        await session.commit()
+    assert (await settings_module.get_cached("k", ttl_s=60)).value == "v1"
+    assert (await settings_module.get_cached("k", ttl_s=0)).value == "v2"
+
+    async def broken(key):  # noqa: ARG001
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(settings_module, "get_setting", broken)
+    assert (await settings_module.get_cached("k", ttl_s=0)).value == "v2"
+
+
+@pytest.mark.asyncio
+async def test_token_from_the_settings_table(settings_db, monkeypatch, tmp_path):  # noqa: ARG001
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    assert (await cc.get_token()).source == "none"
+    await settings_module.set_setting(cc.TOKEN_KEY, f"  {TOKEN}\n")
+    token = await cc.get_token()
+    assert token.value == TOKEN and token.source == "db" and token.saved_at is not None
+    assert await cc.config_error() is None

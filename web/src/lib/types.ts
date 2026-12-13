@@ -112,3 +112,39 @@ export interface CacheHitStat {
 export interface CacheHitStatsResponse {
   items: CacheHitStat[];
 }
+
+export interface ClaudeCodeWindow {
+  status: string | null;
+  utilization: number | null;
+  resets_at: string | null;
+}
+
+/** Written by the proxy after each Claude Code run (settings key `claude_code.status`). */
+export interface ClaudeCodeStatus {
+  updated_at?: string;
+  claude_code_version?: string | null;
+  api_key_source?: string | null;
+  last_success_at?: string;
+  last_request?: {
+    at: string;
+    request_id: string;
+    model: string;
+    ok: boolean;
+    http_status: number;
+    error: string | null;
+  };
+  rate_limit?: {
+    status: string;
+    type: string | null;
+    resets_at: string | null;
+    utilization: number | null;
+    overage_status: string | null;
+    windows: Record<string, ClaudeCodeWindow>;
+    seen_at: string;
+  };
+}
+
+export interface ClaudeCodeInfo {
+  token: { saved: boolean; masked: string | null; saved_at: string | null };
+  status: ClaudeCodeStatus | null;
+}

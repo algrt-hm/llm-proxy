@@ -15,8 +15,7 @@ import httpx
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import __version__
-from .anthropic_limits import RPM_TYPE, TPM_TYPE, get_or_fetch_anthropic_limits
+from . import __version__, claude_code
 from .brave import brave_status
 from .brave import router as brave_router
 from .errors import error_response
@@ -51,7 +50,7 @@ from .providers import (
 )
 from .rest import log_rest_upstreams, rest_status
 from .rest import router as rest_router
-from .ratelimit import AnthropicRateLimiter, GeminiRateLimiter, OpenAIRateLimiter, RateLimiter, estimate_tokens
+from .ratelimit import GeminiRateLimiter, OpenAIRateLimiter, RateLimiter, estimate_tokens
 from .tokens import warm_in_background as warm_tokenizer
 from .retry import (
     MAX_RETRIES,
@@ -86,7 +85,6 @@ OPENAI_PROMPT_CACHE_MODES = {"implicit", "explicit"}
 _GPT_VERSION_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?:-|$)")
 LOGGER = logging.getLogger(PACKAGE_NAME)
 
-anthropic_rate_limiter = AnthropicRateLimiter()
 gemini_rate_limiter = GeminiRateLimiter()
 openai_rate_limiter = OpenAIRateLimiter()
 
@@ -147,6 +145,7 @@ async def lifespan(app: FastAPI):
     print(f"LLM_PROXY_DB_URL={redact_db_url(DB_URL)}")
     await test_db_connectivity()
     await init_db()
+    await claude_code.startup()
     provider_status = await get_or_validate()
     app.state.provider_status = provider_status
     log_validation_results(provider_status)
@@ -157,8 +156,6 @@ async def lifespan(app: FastAPI):
     app.state.provider_models_fetched_at = models_fetched_at
     app.state.provider_models_provider_refreshed_at = {}
     app.state.provider_models_lock = asyncio.Lock()
-    anthropic_limits = await get_or_fetch_anthropic_limits()
-    app.state.anthropic_live_limit_count = anthropic_rate_limiter.apply_live_limits(anthropic_limits, rpm_key=RPM_TYPE, tpm_key=TPM_TYPE)
     refresh_task = asyncio.create_task(_refresh_models_periodically(app))
     # Pass-through token counts need tiktoken's vocabulary, a download on first use.
     warm_tokenizer()
@@ -186,11 +183,10 @@ async def health() -> dict[str, str]:
 async def provider_status(request: Request) -> dict:
     results: dict[str, ProviderStatus] = request.app.state.provider_status
     response: dict = {"providers": {name: {"ok": s.ok, "detail": s.detail} for name, s in results.items()}}
-    live_count = getattr(request.app.state, "anthropic_live_limit_count", 0)
-    response["anthropic_rate_limits"] = {
-        "source": "admin_api" if live_count else "static_table",
-        "models": live_count,
-    }
+    # Checked per call: the dashboard can save a token after startup validation ran.
+    ok, detail = await claude_code.provider_check()
+    response["providers"][claude_code.PROVIDER] = {"ok": ok, "detail": detail}
+    response["claude_code"] = await claude_code.status_report()
     response["brave"] = brave_status()
     response["rest"] = rest_status()
     if trace_stats.trace_failures or trace_stats.cache_hit_failures:
@@ -373,8 +369,10 @@ async def _trace_error_response(
     return error_response(http_status, message, request_id)
 
 
-def _provider_config_error(provider: str) -> str | None:
+async def _provider_config_error(provider: str) -> str | None:
     """Return a config-error detail string if *provider* isn't usable, else None."""
+    if provider == claude_code.PROVIDER:
+        return await claude_code.config_error()
     config = get_provider_config(provider)
     if provider != "gemini" and not config.base_url:
         return f"{provider.upper()}_BASE_URL is not set"
@@ -454,44 +452,6 @@ def _is_cache_enabled(value: Any) -> bool:
     raise ValueError("Invalid 'cache' value. Expected boolean true/false (also accepts 1/0 or true/false strings).")
 
 
-def _inject_anthropic_cache_control(payload: dict) -> dict:
-    """Add cache_control breakpoints to messages for Anthropic prompt caching.
-
-    Marks up to two breakpoints:
-    1. The system/developer message (stable across turns).
-    2. The second-to-last message (caches conversation history).
-    """
-    messages = payload.get("messages")
-    if not messages:
-        return payload
-
-    # Shallow-copy each message dict so we don't mutate trace_payload.
-    messages = [dict(m) for m in messages]
-
-    def _mark(msg: dict) -> None:
-        content = msg.get("content")
-        if content is None:
-            return
-        if isinstance(content, str):
-            msg["content"] = [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]
-        elif isinstance(content, list) and content:
-            last = dict(content[-1])
-            last["cache_control"] = {"type": "ephemeral"}
-            msg["content"] = content[:-1] + [last]
-
-    # Breakpoint 1: system/developer message
-    for msg in messages:
-        if msg.get("role") in ("system", "developer"):
-            _mark(msg)
-            break
-
-    # Breakpoint 2: penultimate message (conversation history)
-    if len(messages) >= 3:
-        _mark(messages[-2])
-
-    return {**payload, "messages": messages}
-
-
 def _openai_prompt_cache_mode() -> str | None:
     mode = getenv("OPENAI_PROMPT_CACHE_MODE", "").strip().lower()
     return mode if mode in OPENAI_PROMPT_CACHE_MODES else None
@@ -525,8 +485,6 @@ def _rate_limiter_for(provider: str) -> RateLimiter | None:
     """Return the client-side rate limiter for *provider*, if it has one."""
     if provider == "openai":
         return openai_rate_limiter
-    if provider == "anthropic":
-        return anthropic_rate_limiter
     return None
 
 
@@ -1051,13 +1009,11 @@ async def chat_completions(request: Request, payload: ChatCompletionRequest):
     incoming_payload.pop("cache", None)
     trace_payload = {**incoming_payload, "model": upstream_model, "stream": stream}
 
-    # Anthropic prompt-caching breakpoints and the OpenAI prompt-cache mode are
-    # injected before the cache and idempotency lookups: traces record the
-    # payload as sent upstream, so lookup hashes must be computed from the same
-    # (injected) payload.
-    if provider == "anthropic":
-        outgoing_payload = _inject_anthropic_cache_control(trace_payload)
-    elif provider == "openai":
+    # The OpenAI prompt-cache mode is injected before the cache and idempotency
+    # lookups: traces record the payload as sent upstream, so lookup hashes must
+    # be computed from the same (injected) payload. (Anthropic requests go
+    # through Claude Code, which manages its own prompt caching.)
+    if provider == "openai":
         outgoing_payload = _inject_openai_prompt_cache_mode(trace_payload, upstream_model)
     else:
         outgoing_payload = trace_payload
@@ -1117,7 +1073,7 @@ async def chat_completions(request: Request, payload: ChatCompletionRequest):
         if served is not None:
             return served
 
-    config_error = _provider_config_error(provider)
+    config_error = await _provider_config_error(provider)
     if config_error:
         return await _trace_error_response(
             request_id=request_id,
@@ -1130,6 +1086,18 @@ async def chat_completions(request: Request, payload: ChatCompletionRequest):
             message=f"Provider {provider!r} is not configured",
             error=config_error,
         )
+
+    if provider == claude_code.PROVIDER:
+        return await claude_code.handle_chat(
+            request_id=request_id,
+            started=started,
+            incoming_payload=incoming_payload,
+            trace_payload=trace_payload,
+            upstream_model=upstream_model,
+            stream=stream,
+            idempotency_key=idempotency_key,
+        )
+
     config = get_provider_config(provider)
 
     if provider == "gemini":
@@ -1250,6 +1218,18 @@ async def embeddings(request: Request, payload: EmbeddingRequest):
             message=f"Unknown provider: {provider}",
         )
 
+    if provider == claude_code.PROVIDER:
+        return await _trace_error_response(
+            request_id=request_id,
+            provider=provider,
+            model=upstream_model,
+            started=started,
+            trace_payload=trace_payload,
+            idempotency_key=idempotency_key,
+            http_status=status.HTTP_400_BAD_REQUEST,
+            message="anthropic has no embeddings endpoint",
+        )
+
     # --- Response cache ---
     if cache_enabled:
         cached = await lookup_response_cache(
@@ -1268,7 +1248,7 @@ async def embeddings(request: Request, payload: EmbeddingRequest):
         if served is not None:
             return served
 
-    config_error = _provider_config_error(provider)
+    config_error = await _provider_config_error(provider)
     if config_error:
         return await _trace_error_response(
             request_id=request_id,

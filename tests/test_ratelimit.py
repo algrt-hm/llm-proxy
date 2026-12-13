@@ -6,13 +6,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from llmproxy.ratelimit import (
-    ANTHROPIC_MODEL_LIMITS,
-    ANTHROPIC_RPM,
-    ANTHROPIC_TPM,
     RPM,
     TPM,
     WINDOW,
-    AnthropicRateLimiter,
     GeminiRateLimiter,
     OpenAIRateLimiter,
     RateLimiter,
@@ -376,15 +372,6 @@ def test_openai_limiter_pro_variants_not_shadowed_by_base_model():
     assert lim._limits_for("gpt-5.2-pro") == (1_000, 400_000)
     assert lim._limits_for("gpt-5.4-pro-2026-03-05") == (1_000, 400_000)
     assert lim._limits_for("gpt-5.5-pro-2026-04-23") == (1_000, 1_000_000)
-
-
-def test_anthropic_limiter_fable_has_own_entry():
-    """claude-fable-* resolves to its own row, not the Anthropic default."""
-    lim = AnthropicRateLimiter()
-    assert lim._limits_for("claude-fable-5") == ANTHROPIC_MODEL_LIMITS["claude-fable"]
-    # Must not silently fall through to the (much lower) family default.
-    assert lim._limits_for("claude-fable-5") != (ANTHROPIC_RPM, ANTHROPIC_TPM)
-    assert lim._limits_for("claude-opus-5") == ANTHROPIC_MODEL_LIMITS["claude-opus"]
 
 
 @pytest.mark.asyncio

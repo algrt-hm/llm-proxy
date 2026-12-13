@@ -25,6 +25,9 @@ def _bool_env(name: str) -> bool:
 
 
 def _provider_api_key_envs(name: str) -> tuple[str, ...]:
+    if name == "anthropic":
+        # Claude Code token: saved on the dashboard, so nothing to check locally.
+        return ()
     if name == "gemini":
         return ("GEMINI_API_KEY", "GOOGLE_API_KEY")
     return (f"{name.upper()}_API_KEY",)
@@ -61,7 +64,9 @@ def _providers_to_test() -> list[str]:
 def _should_test_provider(name: str) -> bool:
     if _bool_env("LLM_PROXY_TEST_FORCE_ALL"):
         return True
-    return any(os.getenv(env_name) for env_name in _provider_api_key_envs(name))
+    envs = _provider_api_key_envs(name)
+    # No local key to look for (anthropic): the proxy answers 503 if it has no token.
+    return not envs or any(os.getenv(env_name) for env_name in envs)
 
 
 def _model_for_provider(name: str) -> str | None:
