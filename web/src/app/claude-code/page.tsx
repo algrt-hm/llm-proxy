@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { deleteClaudeCodeToken, fetchClaudeCode, saveClaudeCodeToken } from "@/lib/api";
 import type { ClaudeCodeInfo, ClaudeCodeStatus } from "@/lib/types";
-import { formatDate } from "@/lib/utils";
+import { formatAge, formatDate } from "@/lib/utils";
 import StatusBadge from "@/components/StatusBadge";
 
 const REFRESH_MS = 30_000;
@@ -60,6 +60,7 @@ function ProxyStatus({ status }: { status: ClaudeCodeStatus | null }) {
   const last = status.last_request;
   const limit = status.rate_limit;
   const windows = Object.entries(limit?.windows ?? {});
+  const now = Date.now();
   return (
     <div>
       <Row label="Last request">
@@ -82,21 +83,35 @@ function ProxyStatus({ status }: { status: ClaudeCodeStatus | null }) {
           ) : (
             <table className="text-sm">
               <tbody>
-                {windows.map(([name, w]) => (
-                  <tr key={name}>
-                    <td className="pr-4 py-0.5 text-zinc-600">{WINDOW_LABELS[name] ?? name}</td>
-                    <td className="pr-4 py-0.5">
-                      <Pill tone={windowTone(w.status, w.utilization)}>
-                        {w.utilization === null ? w.status ?? "—" : `${Math.round(w.utilization * 100)}% used`}
-                      </Pill>
-                    </td>
-                    <td className="py-0.5 text-zinc-500">resets {formatDate(w.resets_at)}</td>
-                  </tr>
-                ))}
+                {windows.map(([name, w]) => {
+                  // The window has started again since this reading, so its figure is out of date.
+                  const reset = w.resets_at !== null && new Date(w.resets_at).getTime() <= now;
+                  return (
+                    <tr key={name}>
+                      <td className="pr-4 py-0.5 text-zinc-600">{WINDOW_LABELS[name] ?? name}</td>
+                      <td className="pr-4 py-0.5">
+                        {reset ? (
+                          <Pill tone="zinc">reset</Pill>
+                        ) : (
+                          <Pill tone={windowTone(w.status, w.utilization)}>
+                            {w.utilization === null ? w.status ?? "—" : `${Math.round(w.utilization * 100)}% used`}
+                          </Pill>
+                        )}
+                      </td>
+                      <td className="py-0.5 text-zinc-500">
+                        {reset ? `reset ${formatDate(w.resets_at)}` : `resets ${formatDate(w.resets_at)}`}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
-          <div className="mt-1 text-xs text-zinc-400">As of {formatDate(limit.seen_at)}</div>
+          <div className="mt-1 text-xs text-zinc-400">
+            From the last request, {formatAge(limit.seen_at, now)} ({formatDate(limit.seen_at)}). Your other Claude use
+            (claude.ai, Claude Code) counts against the same limits but only shows here after the next anthropic/
+            request.
+          </div>
         </Row>
       )}
     </div>
@@ -266,7 +281,9 @@ export default function ClaudeCodePage() {
           </div>
         </div>
         <p className="text-xs text-zinc-400 mb-3">
-          The proxy updates this after each anthropic/ request that runs Claude Code; cache hits don&apos;t change it.
+          Refresh re-reads what the proxy saved. The proxy updates it after each anthropic/ request that runs Claude
+          Code (cache hits don&apos;t), because usage only comes back with a request: the subscription token can&apos;t
+          read the usage endpoint.
         </p>
         {data === null ? <p className="text-sm text-zinc-400">Loading…</p> : <ProxyStatus status={data.status} />}
       </section>

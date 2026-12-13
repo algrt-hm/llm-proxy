@@ -24,6 +24,7 @@ help:
 	@echo "  dev-web            Start frontend dev server on port 3123"
 	@echo "  build-web          Build frontend for production"
 	@echo "  lint-web           Lint frontend code"
+	@echo "  deploy             On the server: pull, restart the proxy, rebuild and restart the web viewer"
 
 CHEAP_OPENAI_MODEL = gpt-5-nano
 CHEAP_OPENROUTER_MODEL = moonshotai/kimi-k2.6
@@ -155,3 +156,14 @@ build-web:
 
 lint-web:
 	cd web && npm run lint
+
+# Run on the server from the checkout, in a login shell: pm2 and npm come from
+# nvm, which isn't on a non-interactive PATH. The build needs the database URL.
+deploy:
+	@if [ -z "$$LLM_PROXY_DATABASE_URL" ]; then echo "LLM_PROXY_DATABASE_URL is not set"; exit 1; fi
+	@command -v pm2 >/dev/null 2>&1 || { echo "pm2 is not on PATH (load nvm first)"; exit 1; }
+	git pull --ff-only
+	uv sync
+	systemctl --user restart llm-proxy
+	cd web && npm ci && npm run build
+	pm2 restart llm-proxy-web
