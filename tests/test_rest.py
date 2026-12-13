@@ -373,7 +373,57 @@ def test_rest_status_hides_keys_and_reports_misconfiguration(tfl, monkeypatch):
         "cache_ttl_s": 300.0,
         "rps": 0.0,
         "user_agent": None,
+        "forwarded_headers": ["accept", "accept-language", "content-type", "user-agent"],
     }
     assert result["bad-name"]["configured"] is False
     assert result["anthropic"]["configured"] is False
     assert "server-key" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_caching_upstream_asks_for_full_answers_and_ignores_client_etags(db, monkeypatch):
+    """With caching on, a client that sends its last ETag each time (mxa's weather tool) still
+    gets hits: the conditional headers are neither in the cache key nor sent upstream, so a miss
+    fetches a full 200 the cache can keep rather than an uncacheable 304."""
+    monkeypatch.setenv("TFL_FORWARD_HEADERS", "If-None-Match, If-Modified-Since")
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if "if-none-match" in request.headers:
+            return httpx.Response(304)
+        return httpx.Response(200, json={"n": len(calls)}, headers={"ETag": '"v1"'})
+
+    async with _client(handler) as client:
+        first = await rest_module.rest_proxy("tfl", "obs", _build_request(client, headers={"If-None-Match": '"v1"'}))
+        second = await rest_module.rest_proxy("tfl", "obs", _build_request(client, headers={"If-None-Match": '"v9"', "If-Modified-Since": "x"}))
+        fresh = await rest_module.rest_proxy("tfl", "obs", _build_request(client, headers={"If-None-Match": '"v1"', "Cache-Control": "no-cache"}))
+
+    assert first.status_code == 200 and first.headers["x-cache"] == "miss"
+    assert first.headers["etag"] == '"v1"'  # the upstream's validator still reaches the client
+    assert second.status_code == 200 and second.headers["x-cache"] == "hit"
+    assert json.loads(second.body) == {"n": 1}
+    assert fresh.status_code == 200 and json.loads(fresh.body) == {"n": 2}
+    assert all("if-none-match" not in c.headers and "if-modified-since" not in c.headers for c in calls)
+    async with db() as session:
+        stored = (await session.execute(select(Trace.request_json).order_by(Trace.id))).scalars().all()
+    assert all("if-none-match" not in payload for payload in stored)
+
+
+@pytest.mark.asyncio
+async def test_non_caching_upstream_forwards_conditional_headers(traces, monkeypatch):
+    """Without a cache there is nothing to refill: the client's ETag goes upstream and a 304 comes back."""
+    monkeypatch.setenv("TFL_FORWARD_HEADERS", "If-None-Match")
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(304)
+
+    async with _client(handler) as client:
+        response = await rest_module.rest_proxy("tfl", "obs", _build_request(client, headers={"If-None-Match": '"v1"'}))
+
+    assert response.status_code == 304
+    assert "x-cache" not in response.headers
+    assert seen[0].headers["if-none-match"] == '"v1"'
+    assert "headers" not in traces[0]["request_payload"]  # kept out of the trace

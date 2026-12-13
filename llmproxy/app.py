@@ -15,7 +15,7 @@ import httpx
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import __version__, claude_code
+from . import __version__, cache_settings, claude_code
 from .brave import brave_status
 from .brave import router as brave_router
 from .errors import error_response
@@ -150,6 +150,7 @@ async def lifespan(app: FastAPI):
     app.state.provider_status = provider_status
     log_validation_results(provider_status)
     log_rest_upstreams()
+    await cache_settings.save()
     log_openai_prompt_cache_mode()
     provider_models, models_fetched_at = await get_or_fetch_models()
     app.state.provider_models = provider_models

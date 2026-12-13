@@ -340,7 +340,14 @@ Per-upstream settings (`<NAME>` is the upper-cased name):
   and never contains the key. Requests to an unlisted or misconfigured
   upstream are not traced.
 - **Caching** applies to `GET` responses with a 2xx status, keyed on path, query
-  and forwarded headers (except `User-Agent`). A hit returns `x-cache: hit`, an
+  and forwarded headers (except `User-Agent`, `If-None-Match` and
+  `If-Modified-Since`: a client that sends the tag of its last answer each time,
+  as mxa's weather tool does, would otherwise never hit). When an upstream
+  caches, those two headers are not sent to it either, so a miss always fetches
+  a full answer the cache can keep; forwarded, the upstream would answer `304`,
+  which can't be cached, and once the cached copy expired every request would
+  go upstream until the resource changed. A cached `200` is a valid answer to a
+  conditional request. Without a cache they are forwarded as configured. A hit returns `x-cache: hit`, an
   `Age` header and the original `x-request-id`, and is logged in `cache_hits`;
   a cacheable miss returns `x-cache: miss`. Send `Cache-Control: no-cache` to
   skip the lookup; the fresh answer then replaces the cached one. JSON is
@@ -531,7 +538,7 @@ pm2 save
 - `pm2 save` writes the process list that `pm2 resurrect` restores, which is what brings the viewer back after a reboot (run `pm2 resurrect` from `pm2 startup`, or from a systemd unit).
 - After pulling a change to `web/`: `npm ci && npm run build && pm2 restart llm-proxy-web`, with the variable exported.
 
-Pages: Dashboard (`/`), Traces (`/traces` — split-pane with inline detail), Latency (`/latency` — one scatter plot per provider/model, or per endpoint for a REST upstream (its paths are grouped by first segment, so every TfL `Journey/...` request is one plot): a dot per request over time, with lines at the 50th, 75th, 90th, 95th and 99th percentiles, computed in Postgres; log or linear scale, click a dot to open its trace), Cache Hits (`/cache-hits` — split-pane with inline detail), Claude Code (`/claude-code` — save or remove the subscription token for `anthropic/` requests, and see the proxy's last Claude Code request and usage-limit utilisation). The Claude Code page is the viewer's only write: it stores the token in the `settings` table, which the proxy creates at startup.
+Pages: Dashboard (`/`), Traces (`/traces` — split-pane with inline detail), Latency (`/latency` — one scatter plot per provider/model, or per endpoint for a REST upstream (its paths are grouped by first segment, so every TfL `Journey/...` request is one plot): a dot per request over time, with lines at the 50th, 75th, 90th, 95th and 99th percentiles, computed in Postgres; log or linear scale, click a dot to open its trace), Cache Hits (`/cache-hits` — split-pane with inline detail), Cache Settings (`/cache-settings` — what the proxy caches and for how long: each REST upstream's cache time and extra forwarded headers, Brave (never cached) and the LLM response cache, with upstream calls, cache hits and hit rate over the chosen period; an upstream with traffic that is no longer configured is listed as not configured; the settings come from a snapshot the proxy saves at startup, so they show the configuration of the running proxy), Claude Code (`/claude-code` — save or remove the subscription token for `anthropic/` requests, and see the proxy's last Claude Code request and usage-limit utilisation). The Claude Code page is the viewer's only write: it stores the token in the `settings` table, which the proxy creates at startup.
 
 The dashboard's By Provider / Model table has one row per provider and requested model (Model (in)), with Model (out) the model the responses most often report (e.g. `gpt-5-nano` → `gpt-5-nano-2025-08-07`); a REST upstream is a single row. Its Est. Cost column, and the cost-by-provider chart, are in USD and come from one of:
 
@@ -542,7 +549,7 @@ The dashboard's By Provider / Model table has one row per provider and requested
 
 ## Database & observability
 
-Every request and response is recorded in full in the `traces` table. A small `settings` table holds the Claude Code token (written by the trace viewer) and the status the proxy reports back after each Claude Code run. Database access goes through SQLAlchemy, so the backend can be SQLite (the default) or Postgres; set it with `LLM_PROXY_DB_URL`.
+Every request and response is recorded in full in the `traces` table. A small `settings` table holds the Claude Code token (written by the trace viewer), the status the proxy reports back after each Claude Code run, and the cache settings the proxy saves at every startup for the viewer's Cache Settings page. Database access goes through SQLAlchemy, so the backend can be SQLite (the default) or Postgres; set it with `LLM_PROXY_DB_URL`.
 
 - `make stats-sqlite` (per-model trace counts, token usage, cache hit rates)
 - `make stats-postgres` (same stats from `LLM_PROXY_DATABASE_URL`)
@@ -570,6 +577,7 @@ Token counts for LLM traces come from the `usage` object in the response. Brave 
 ├─ tests/
 │  ├─ __init__.py
 │  ├─ conftest.py           # Stands a whitespace tokenizer in for tiktoken, so tests stay offline
+│  ├─ test_cache_settings.py # Cache settings snapshot for the viewer: per-upstream cache times, no keys, save never fails
 │  ├─ test_claude_code.py   # anthropic via Claude Code: prompt flattening, options, outcomes, retries, streaming, concurrency, settings
 │  ├─ test_brave.py         # Brave pass-through: forwarding, validation, tracing, retries, pacing, timeouts
 │  ├─ test_gemini.py        # Gemini config builder tests (thinking/reasoning)
@@ -585,6 +593,7 @@ Token counts for LLM traces come from the `usage` object in the response. Brave 
 │  ├─ __init__.py           # Package version
 │  ├─ app.py                # FastAPI app, routing, proxy logic (chat + embeddings), compatibility endpoints, streaming SSE parse
 │  ├─ brave.py              # Brave Search pass-through (/brave/res/v1/{path}) + per-second pacer
+│  ├─ cache_settings.py     # Snapshot of what is cached and for how long, saved at startup for the viewer's Cache Settings page
 │  ├─ claude_code.py        # anthropic transport: Claude Agent SDK (Claude Code CLI) with a subscription token
 │  ├─ constants.py          # Package name, validation timeout
 │  ├─ db.py                 # SQLAlchemy async engine + traces/cache_hits/settings tables + DB URL redaction
@@ -608,8 +617,9 @@ Token counts for LLM traces come from the `usage` object in the response. Brave 
    ├─ package.json           # Frontend deps (next, react, tailwindcss, pg)
    ├─ next.config.ts         # Next.js config
    ├─ src/lib/db.ts          # Shared Postgres pool (pg.Pool, LLM_PROXY_DATABASE_URL)
-   ├─ src/app/               # Pages: dashboard (/), traces (split-pane), latency (scatter per model), cache hits (split-pane), Claude Code token + status
+   ├─ src/app/               # Pages: dashboard (/), traces (split-pane), latency (scatter per model), cache hits (split-pane), cache settings, Claude Code token + status
    ├─ src/app/api/traces/    # API routes querying Postgres directly
    ├─ src/app/api/claude-code/ # GET/PUT/DELETE the Claude Code token in the settings table
+   ├─ src/app/api/cache-settings/ # GET the proxy's cache settings snapshot + upstream calls and cache hits per provider
    └─ src/components/        # Nav, JsonTree, BarChart, LatencyScatter, TraceTable, CacheHitDetailPanel, filters, badges
 ```

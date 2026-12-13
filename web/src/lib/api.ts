@@ -2,6 +2,7 @@ import type {
   CacheHitItem,
   ClaudeCodeInfo,
   CacheHitStatsResponse,
+  CacheSettingsResponse,
   LatencyResponse,
   PaginatedResponse,
   ProviderModels,
@@ -117,4 +118,14 @@ export async function saveClaudeCodeToken(token: string): Promise<ClaudeCodeInfo
 
 export async function deleteClaudeCodeToken(): Promise<ClaudeCodeInfo | { error: string }> {
   return claudeCodeResult(await fetch(CLAUDE_CODE, { method: "DELETE" }));
+}
+
+/** null when the route answers with an error; rejects on a network failure or when *signal* aborts. */
+export async function fetchCacheSettings(
+  params: { since?: string },
+  signal?: AbortSignal
+): Promise<CacheSettingsResponse | null> {
+  const res = await fetch(`/api/cache-settings${qs(params)}`, { cache: "no-store", signal });
+  if (!res.ok) return null;
+  return res.json();
 }

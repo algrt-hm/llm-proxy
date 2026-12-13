@@ -148,3 +148,38 @@ export interface ClaudeCodeInfo {
   token: { saved: boolean; masked: string | null; saved_at: string | null };
   status: ClaudeCodeStatus | null;
 }
+
+export interface RestCacheSetting {
+  name: string;
+  configured: boolean;
+  base_url?: string;
+  auth?: boolean;
+  cache_ttl_s?: number;
+  rps?: number;
+  user_agent?: string | null;
+  forwarded_headers?: string[];
+  detail?: string;
+}
+
+/** Saved by the proxy at startup (settings key `proxy.cache_settings`). */
+export interface CacheSettings {
+  updated_at: string;
+  llm: { applies_to: string; ttl_s: number | null; key: string; opt_out: string; rules: string[] };
+  rest: RestCacheSetting[];
+  // Absent in snapshots saved before they were added.
+  rest_default_forwarded_headers?: string[];
+  rest_unkeyed_headers?: string[];
+  rest_rules: string[];
+  brave: { cached: boolean; reason: string };
+}
+
+export interface CacheUsage {
+  provider: string;
+  calls: number;
+  hits: number;
+}
+
+export interface CacheSettingsResponse {
+  settings: CacheSettings | null;
+  usage: CacheUsage[];
+}

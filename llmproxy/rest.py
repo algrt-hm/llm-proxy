@@ -59,8 +59,17 @@ FORWARDED_HEADERS = {"accept", "accept-language", "content-type", "user-agent"}
 # Never forwarded, whatever <NAME>_FORWARD_HEADERS says: the proxy supplies the
 # credentials, and forwarded headers are stored in the trace.
 CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}
-# Forwarded but kept out of the trace payload, so it does not split the cache.
-UNTRACED_HEADERS = {"user-agent"}
+# A client's ETag or date of its last answer. They differ on almost every
+# request (mxa's weather tool sends one each time), so they are never part of
+# the cache key, and when an upstream caches they are not sent upstream either:
+# a miss then always fetches a full answer the cache can keep. Forwarded, the
+# upstream would answer 304, which can't be cached, so once a cached copy
+# expired every later request would go upstream for another 304. A cached 200
+# is a valid answer to a conditional request.
+CONDITIONAL_HEADERS = {"if-none-match", "if-modified-since"}
+# Forwarded (conditional ones only when not caching) but kept out of the trace
+# payload, so they do not split the cache.
+UNTRACED_HEADERS = {"user-agent"} | CONDITIONAL_HEADERS
 # What may go in a header value (RFC 9110 field-value): visible ASCII, space,
 # tab and obs-text (Latin-1's upper half). A control character would be refused
 # by h11 at send time and come back as a 502, not as a configuration error.
@@ -181,6 +190,7 @@ def rest_status() -> dict[str, dict[str, object]]:
             "cache_ttl_s": upstream.cache_ttl_s,
             "rps": upstream.rps,
             "user_agent": upstream.user_agent,
+            "forwarded_headers": sorted(upstream.forwarded_headers),
         }
     return result
 
@@ -332,6 +342,10 @@ async def rest_proxy(name: str, path: str, request: Request) -> Response:
         if cached is not None and cached_response is not None:
             await record_cache_hit(provider=name, model=model, cache_type="response", cached_trace_id=cached.id, request_payload=trace_payload)
             return cached_response
+    if cacheable:
+        # Ask for the full answer, so this miss refills the cache (see CONDITIONAL_HEADERS).
+        for header in CONDITIONAL_HEADERS:
+            headers.pop(header.encode("latin-1"), None)
 
     for header, value in auth_headers.items():
         headers[header.lower().encode("latin-1")] = value.encode("utf-8")

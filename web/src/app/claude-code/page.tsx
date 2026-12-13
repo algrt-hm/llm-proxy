@@ -109,14 +109,25 @@ export default function ClaudeCodePage() {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [checkedAt, setCheckedAt] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    const result = await fetchClaudeCode();
-    if ("error" in result) {
-      setLoadError(result.error);
-    } else {
-      setLoadError(null);
-      setData(result);
+    setRefreshing(true);
+    try {
+      const result = await fetchClaudeCode();
+      if ("error" in result) {
+        setLoadError(result.error);
+      } else {
+        setLoadError(null);
+        setData(result);
+        // Only a successful check counts: after a failure the error banner says so.
+        setCheckedAt(new Date().toISOString());
+      }
+    } catch {
+      setLoadError("Could not reach the viewer's API");
+    } finally {
+      setRefreshing(false);
     }
   }, []);
 
@@ -240,16 +251,23 @@ export default function ClaudeCodePage() {
       </section>
 
       <section className="border rounded-lg p-4">
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center justify-between mb-1">
           <h2 className="text-sm font-medium text-zinc-500">Proxy status</h2>
-          <button
-            type="button"
-            onClick={load}
-            className="px-3 py-1 text-xs border rounded hover:bg-zinc-100"
-          >
-            Refresh
-          </button>
+          <div className="flex items-center gap-3">
+            {checkedAt && <span className="text-xs text-zinc-400">Checked {formatDate(checkedAt)}</span>}
+            <button
+              type="button"
+              onClick={() => load()}
+              disabled={refreshing}
+              className="px-3 py-1 text-xs border rounded hover:bg-zinc-100 disabled:opacity-40"
+            >
+              {refreshing ? "Refreshing…" : "Refresh"}
+            </button>
+          </div>
         </div>
+        <p className="text-xs text-zinc-400 mb-3">
+          The proxy updates this after each anthropic/ request that runs Claude Code; cache hits don&apos;t change it.
+        </p>
         {data === null ? <p className="text-sm text-zinc-400">Loading…</p> : <ProxyStatus status={data.status} />}
       </section>
     </div>

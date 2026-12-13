@@ -8,6 +8,7 @@ const links = [
   { href: "/traces", label: "Traces" },
   { href: "/latency", label: "Latency" },
   { href: "/cache-hits", label: "Cache Hits" },
+  { href: "/cache-settings", label: "Cache Settings" },
   { href: "/claude-code", label: "Claude Code" },
 ];
 
