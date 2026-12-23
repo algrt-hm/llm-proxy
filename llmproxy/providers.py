@@ -16,6 +16,7 @@ PROVIDERS = (
     "cerebras",
     "anthropic",
     "deepseek",
+    "moonshot",
 )
 DEFAULT_PROVIDER = getenv("LLM_PROXY_DEFAULT_PROVIDER", "openai").strip().lower()
 if DEFAULT_PROVIDER not in PROVIDERS:
@@ -30,6 +31,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "cerebras": "https://api.cerebras.ai/v1",
     "deepseek": "https://api.deepseek.com",
+    "moonshot": "https://api.moonshot.ai/v1",
 }
 
 

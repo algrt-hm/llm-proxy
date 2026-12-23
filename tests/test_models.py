@@ -7,7 +7,7 @@ import pytest
 
 from llmproxy import app as app_module
 from llmproxy import models as models_module
-from llmproxy.providers import get_provider_config
+from llmproxy.providers import get_provider_config, parse_model
 
 
 def _setup_app_state(monkeypatch, models: dict, fetched_at: datetime) -> None:
@@ -16,6 +16,35 @@ def _setup_app_state(monkeypatch, models: dict, fetched_at: datetime) -> None:
     monkeypatch.setattr(state, "provider_models_fetched_at", fetched_at, raising=False)
     monkeypatch.setattr(state, "provider_models_provider_refreshed_at", {}, raising=False)
     monkeypatch.setattr(state, "provider_models_lock", asyncio.Lock(), raising=False)
+
+
+@pytest.mark.asyncio
+async def test_moonshot_models_listed_from_official_api_and_enriched(monkeypatch):
+    """moonshot uses the international API and is ``moonshotai`` on models.dev."""
+    for var in ("MOONSHOT_BASE_URL", "MOONSHOT_AUTH_HEADER", "MOONSHOT_AUTH_PREFIX", "MOONSHOT_AUTH_QUERY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("MOONSHOT_API_KEY", "test-moonshot-key")
+    get_provider_config.cache_clear()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://api.moonshot.ai/v1/models"
+        assert request.headers["authorization"] == "Bearer test-moonshot-key"
+        return httpx.Response(200, json={"object": "list", "data": [{"id": "kimi-k3.1-pro", "object": "model", "created": 0}]})
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await models_module.fetch_models("moonshot", client)
+    finally:
+        get_provider_config.cache_clear()
+
+    models_dev = {"moonshotai": {"models": {"kimi-k3.1-pro": {"limit": {"context": 1048576, "output": 1048576}}}}}
+    models_module._enrich_models({"moonshot": result}, models_module._build_context_lookup(models_dev))
+    assert [m["id"] for m in result] == ["kimi-k3.1-pro"]
+    assert result[0]["context_length"] == 1048576
+
+
+def test_parse_model_moonshot_prefix():
+    assert parse_model("moonshot/kimi-k3.1-pro") == ("moonshot", "kimi-k3.1-pro")
 
 
 @pytest.mark.asyncio

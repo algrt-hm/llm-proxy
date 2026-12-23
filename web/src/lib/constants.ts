@@ -8,6 +8,7 @@ export const PROVIDER_COLORS: Record<string, string> = {
   cerebras: "bg-red-100 text-red-800",
   anthropic: "bg-orange-100 text-orange-800",
   deepseek: "bg-cyan-100 text-cyan-800",
+  moonshot: "bg-indigo-100 text-indigo-800",
 };
 
 export const PROVIDER_BAR_COLORS: Record<string, string> = {
@@ -18,6 +19,7 @@ export const PROVIDER_BAR_COLORS: Record<string, string> = {
   cerebras: "#ef4444",
   anthropic: "#f97316",
   deepseek: "#06b6d4",
+  moonshot: "#6366f1",
 };
 
 // Latency page. Percentile lines are one hue, light to dark with the

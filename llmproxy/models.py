@@ -30,6 +30,7 @@ _MODELS_DEV_PROVIDERS: dict[str, str] = {
     "gemini": "google",
     "cerebras": "cerebras",
     "perplexity": "perplexity",
+    "moonshot": "moonshotai",
 }
 
 PERPLEXITY_MODELS: ModelList = [
@@ -161,7 +162,7 @@ async def fetch_models(name: str, client: httpx.AsyncClient) -> ModelList:
     if name == "openrouter":
         return await _fetch_openai_format(client, config, parser=_parse_openrouter_model)
 
-    # openai, cerebras — standard OpenAI format
+    # openai, cerebras, deepseek, moonshot — standard OpenAI format
     return await _fetch_openai_format(client, config)
 
 

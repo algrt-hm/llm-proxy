@@ -11,8 +11,9 @@ const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 5_000;
 const RETRY_MS = 5 * 60 * 1000;
 
-// models.dev names providers by company; the proxy's gemini is its google.
-const MODELS_DEV_PROVIDER: Record<string, string> = { gemini: "google" };
+// models.dev names providers by company: the proxy's gemini is its google,
+// moonshot its moonshotai.
+const MODELS_DEV_PROVIDER: Record<string, string> = { gemini: "google", moonshot: "moonshotai" };
 
 export interface ModelCost {
   input: number;

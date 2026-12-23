@@ -12,6 +12,7 @@ It detects which of the following API keys are configured:
 - GEMINI_API_KEY (or GOOGLE_API_KEY)
 - CEREBRAS_API_KEY
 - DEEPSEEK_API_KEY
+- MOONSHOT_API_KEY
 
 and enables the corresponding provider functionality. Anthropic needs no API key: its requests run
 through Claude Code on a Claude subscription, with a token saved from the trace viewer
@@ -30,7 +31,7 @@ and [any REST API you name](#generic-rest-pass-through). The proxy holds their k
 traces every call and, for the generic route, can cache `GET` responses for a set time.
 
 You select the model/provider via the `model` field
-(Perplexity, OpenAI, OpenRouter, Google Gemini, Cerebras, Anthropic, DeepSeek).
+(Perplexity, OpenAI, OpenRouter, Google Gemini, Cerebras, Anthropic, DeepSeek, Moonshot AI).
 
 Model selection supports a provider prefix, e.g. `openai/gpt-4o-mini` or
 `openrouter/openai/gpt-4o-mini`. The older colon form (`openai:gpt-4o-mini`) still
@@ -45,6 +46,7 @@ Each provider except Anthropic needs an API key. Base URLs have built-in default
 - GEMINI_API_KEY (or GOOGLE_API_KEY)
 - CEREBRAS_API_KEY / CEREBRAS_BASE_URL
 - DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL
+- MOONSHOT_API_KEY / MOONSHOT_BASE_URL (Kimi, e.g. `moonshot/kimi-k3.1-pro`; see [below](#moonshot-ai-kimi))
 - Anthropic: a Claude Code subscription token, or CLAUDE_CODE_OAUTH_TOKEN as a fallback (see [below](#anthropic-via-claude-code-agent-sdk))
 
 The pass-throughs are not LLM providers and have their own variables (see their sections below):
@@ -209,6 +211,25 @@ Each request is a CLI process of a few hundred MB, so at most `CLAUDE_CODE_MAX_C
 ```
 
 Startup validation only checks that a token is there, because probing it would spend subscription usage on every restart. The last request's outcome shows whether it works.
+
+## Moonshot AI (Kimi)
+
+`moonshot/<model>` goes to Moonshot's official API (`https://api.moonshot.ai/v1`) with
+`MOONSHOT_API_KEY`, e.g. `moonshot/kimi-k3.1-pro`. `/v1/models/moonshot` lists what the key can use.
+Requests are passed through unchanged, so Moonshot's own rules for `kimi-k3.1-pro` apply:
+
+- **Reasoning defaults to `max`.** Set it with `reasoning_effort`: `low`, `high` or `max`, so send
+  `low` for quick or cheap requests. Moonshot documents reasoning as always on, but `none` was
+  accepted and turned it off when tried on 23 Dec 2026. `thinking` is not supported.
+- **Leave out the sampling parameters.** `temperature` (1.0), `top_p` (0.95), `n` (1) and the
+  penalties (0) are fixed, and Moonshot documents any other value as an error.
+- **Reasoning counts towards the output limit and the bill.** A small `max_completion_tokens` can be
+  used up before there is any answer.
+- **Multi-turn and tool calls:** send the assistant message back whole, `reasoning_content` included.
+- There is no documented embeddings endpoint.
+
+Keys from `platform.kimi.ai` (used here) and `platform.kimi.com` (China) are not interchangeable; for
+the latter, set `MOONSHOT_BASE_URL=https://api.moonshot.cn/v1`.
 
 ## Brave Search pass-through
 
