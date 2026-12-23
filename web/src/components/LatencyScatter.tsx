@@ -177,7 +177,7 @@ export default function LatencyScatter({
         viewBox={`0 0 ${W} ${H}`}
         className={`w-full ${hovered ? "cursor-pointer" : ""}`}
         role="img"
-        aria-label={`Latency over time for ${series.provider} ${series.model}, ${series.n} requests`}
+        aria-label={`Latency over time for ${series.provider}${series.model ? ` ${series.model}` : ""}, ${series.n} requests`}
         onMouseMove={(event) => setHover(nearest(event))}
         onMouseLeave={() => setHover(null)}
         onClick={() => hovered && router.push(`/traces/${hovered[0]}`)}
@@ -233,6 +233,7 @@ export default function LatencyScatter({
           }}
         >
           <div className="font-medium text-zinc-900">{formatLatency(hovered[2])}</div>
+          <div className="font-mono text-zinc-700">{hovered[4] ?? "—"}</div>
           <div className="text-zinc-500">{formatDate(new Date(hovered[1]).toISOString())}</div>
           <div className="text-zinc-500">
             {hovered[3] === null ? "no response" : `HTTP ${hovered[3]}`} · trace {hovered[0]}

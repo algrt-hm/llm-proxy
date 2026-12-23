@@ -21,9 +21,12 @@ const COST_NOTES: Record<NonNullable<ProviderModelStat["cost_source"]>, string> 
 
 interface StatsTableProps {
   stats: ProviderModelStat[];
+  showModelIn?: boolean;
+  /** Off when the rows hold successful calls only: every row would read 100%. */
+  showSuccess?: boolean;
 }
 
-export default function StatsTable({ stats }: StatsTableProps) {
+export default function StatsTable({ stats, showModelIn = false, showSuccess = true }: StatsTableProps) {
   if (stats.length === 0) {
     return (
       <p className="text-zinc-400 text-sm py-8 text-center">No data</p>
@@ -37,10 +40,10 @@ export default function StatsTable({ stats }: StatsTableProps) {
           <tr className="border-b text-left text-zinc-500">
             <th className="py-2 pr-3 font-medium">Provider</th>
             <th className="py-2 pr-3 font-medium">Model (out)</th>
-            <th className="py-2 pr-3 font-medium">Model (in)</th>
+            {showModelIn && <th className="py-2 pr-3 font-medium">Model (in)</th>}
             <th className="py-2 pr-3 font-medium text-right">Traces</th>
             <th className="py-2 pr-3 font-medium text-right">Avg Latency</th>
-            <th className="py-2 pr-3 font-medium text-right">Success</th>
+            {showSuccess && <th className="py-2 pr-3 font-medium text-right">Success</th>}
             <th className="py-2 pr-3 font-medium text-right">Tok In</th>
             <th className="py-2 pr-3 font-medium text-right">Tok Out</th>
             <th className="py-2 pr-3 font-medium text-right">Tok Total</th>
@@ -72,7 +75,7 @@ export default function StatsTable({ stats }: StatsTableProps) {
             const passThrough = !(s.provider in PROVIDER_COLORS);
             return (
               <tr
-                key={`${s.provider}-${s.model}-${s.model_out}`}
+                key={`${s.provider}-${s.model ?? ""}-${s.model_out ?? ""}`}
                 className="border-b border-zinc-100"
               >
                 <td className="py-2 pr-3">
@@ -81,16 +84,20 @@ export default function StatsTable({ stats }: StatsTableProps) {
                 <td className="py-2 pr-3 font-mono text-xs">
                   {s.model_out ?? NONE}
                 </td>
-                <td className="py-2 pr-3 font-mono text-xs">
-                  {s.model ?? NONE}
-                </td>
+                {showModelIn && (
+                  <td className="py-2 pr-3 font-mono text-xs">
+                    {s.model ?? NONE}
+                  </td>
+                )}
                 <td className="py-2 pr-3 text-right">{s.traces}</td>
                 <td className="py-2 pr-3 text-right">
                   {formatLatency(s.avg_ms)}
                 </td>
-                <td className="py-2 pr-3 text-right">
-                  {successRate(s.ok, s.traces)}
-                </td>
+                {showSuccess && (
+                  <td className="py-2 pr-3 text-right">
+                    {successRate(s.ok, s.traces)}
+                  </td>
+                )}
                 <td className="py-2 pr-3 text-right">
                   {formatTokens(s.tok_in)}
                 </td>

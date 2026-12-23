@@ -1,9 +1,12 @@
 import type {
+  ApiFailuresResponse,
   CacheHitItem,
   ClaudeCodeInfo,
   CacheHitStatsResponse,
   CacheSettingsResponse,
+  LatencyGroupBy,
   LatencyResponse,
+  ModelGroupBy,
   PaginatedResponse,
   ProviderModels,
   StatsResponse,
@@ -27,20 +30,30 @@ export async function fetchProviders(): Promise<ProviderModels> {
   return res.json();
 }
 
-export async function fetchStats(params: {
-  since?: string;
-  until?: string;
-}): Promise<StatsResponse | null> {
-  const res = await fetch(`${BASE}/stats${qs(params)}`);
+export async function fetchStats(
+  params: {
+    since?: string;
+    until?: string;
+    group_by?: ModelGroupBy;
+    ok_only?: string;
+  },
+  signal?: AbortSignal
+): Promise<StatsResponse | null> {
+  const res = await fetch(`${BASE}/stats${qs(params)}`, { signal });
   if (!res.ok) return null;
   return res.json();
 }
 
-export async function fetchLatency(params: {
-  since?: string;
-  until?: string;
-}): Promise<LatencyResponse | null> {
-  const res = await fetch(`${BASE}/latency${qs(params)}`);
+export async function fetchLatency(
+  params: {
+    since?: string;
+    until?: string;
+    ok_only?: string;
+    group_by?: LatencyGroupBy;
+  },
+  signal?: AbortSignal
+): Promise<LatencyResponse | null> {
+  const res = await fetch(`${BASE}/latency${qs(params)}`, { signal });
   if (!res.ok) return null;
   return res.json();
 }
@@ -82,11 +95,27 @@ export async function fetchCacheHits(params: {
   return res.json();
 }
 
-export async function fetchCacheHitStats(params: {
-  since?: string;
-  until?: string;
-}): Promise<CacheHitStatsResponse | null> {
-  const res = await fetch(`${BASE}/cache-hits/stats${qs(params)}`);
+export async function fetchCacheHitStats(
+  params: {
+    since?: string;
+    until?: string;
+    group_by?: ModelGroupBy;
+  },
+  signal?: AbortSignal
+): Promise<CacheHitStatsResponse | null> {
+  const res = await fetch(`${BASE}/cache-hits/stats${qs(params)}`, { signal });
+  if (!res.ok) return null;
+  return res.json();
+}
+
+export async function fetchFailures(
+  params: {
+    since?: string;
+    until?: string;
+  },
+  signal?: AbortSignal
+): Promise<ApiFailuresResponse | null> {
+  const res = await fetch(`${BASE}/failures${qs(params)}`, { signal });
   if (!res.ok) return null;
   return res.json();
 }

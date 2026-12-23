@@ -29,11 +29,13 @@ export interface ProviderModels {
   providers: Record<string, string[]>;
 }
 
+export type ModelGroupBy = "model_out" | "model_in";
+
 export interface ProviderModelStat {
   provider: string;
-  /** null for a REST upstream: its calls are one row, not one per path */
+  /** null for a REST upstream, or when grouped by model_out */
   model: string | null;
-  /** Most frequent `model` reported in the response bodies for this model (in); null when none report one (errors, pass-throughs) */
+  /** Response model (falling back via modal reported model / requested model for LLM traces without one; Brave endpoint when grouped by model_out; null for REST upstreams) */
   model_out: string | null;
   traces: number;
   avg_ms: number;
@@ -67,17 +69,32 @@ export interface StatsTotals {
   tok_cached_out: number;
 }
 
+export interface ProviderStat {
+  provider: string;
+  traces: number;
+  avg_ms: number;
+  tok_in: number;
+  tok_out: number;
+  tok_total: number;
+}
+
 export interface StatsResponse {
+  group_by: ModelGroupBy;
+  ok_only: boolean;
   by_provider_model: ProviderModelStat[];
+  by_provider: ProviderStat[];
   totals: StatsTotals;
 }
 
-// One request on the latency page: [trace id, epoch ms, latency ms, status code]
-export type LatencyPoint = [number, number, number, number | null];
+// One request on the latency page: [trace id, epoch ms, latency ms, status code, model (out)]
+export type LatencyPoint = [number, number, number, number | null, string | null];
+
+export type LatencyGroupBy = "model_out" | "provider";
 
 export interface LatencySeries {
   provider: string;
-  model: string;
+  /** Response model for LLM providers (with fallback for failures without one; null when grouped by provider), endpoint for Brave, first path segment for REST upstreams. */
+  model: string | null;
   n: number;
   // Latency in ms over every request in the window; stddev is the population one.
   mean: number;
@@ -88,6 +105,7 @@ export interface LatencySeries {
 }
 
 export interface LatencyResponse {
+  group_by: LatencyGroupBy;
   percentiles: number[];
   series: LatencySeries[];
 }
@@ -103,14 +121,33 @@ export interface CacheHitItem {
 
 export interface CacheHitStat {
   provider: string;
-  model: string;
+  /** null for a REST upstream, or when grouped by model_out */
+  model: string | null;
+  /** Response model (falling back via modal reported model / requested model for LLM traces without one; Brave endpoint when grouped by model_out; null for REST upstreams) */
+  model_out: string | null;
   traces: number;
   cache_hits: number;
   hit_pct: number;
 }
 
 export interface CacheHitStatsResponse {
+  group_by: ModelGroupBy;
   items: CacheHitStat[];
+}
+
+export interface ApiFailureStat {
+  provider: string;
+  /** Model (out), resolved as in the stats table; Brave endpoint; a REST upstream's first path segment */
+  model: string;
+  status_code: number | null;
+  count: number;
+  last_seen: string | null;
+  latest_trace_id: number;
+  error: string | null;
+}
+
+export interface ApiFailuresResponse {
+  items: ApiFailureStat[];
 }
 
 export interface ClaudeCodeWindow {

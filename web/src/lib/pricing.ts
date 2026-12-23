@@ -119,9 +119,10 @@ const BRAVE_ANSWERS_PER_CALL = 0.004; // chat/completions, plus tokens
 const BRAVE_ANSWERS_PER_TOKEN = 5 / 1_000_000; // input and output alike
 
 /** USD for a Brave endpoint (the trace's model is its path) over its successful calls. */
-export function braveCost(t: { model: string; ok: number; tok_in: number; tok_out: number }): number {
-  if (t.model.startsWith("spellcheck") || t.model.startsWith("suggest")) return t.ok * BRAVE_LOOKUP_PER_CALL;
-  if (t.model.startsWith("chat/")) {
+export function braveCost(t: { model: string | null; ok: number; tok_in: number; tok_out: number }): number {
+  const endpoint = t.model ?? "";
+  if (endpoint.startsWith("spellcheck") || endpoint.startsWith("suggest")) return t.ok * BRAVE_LOOKUP_PER_CALL;
+  if (endpoint.startsWith("chat/")) {
     // tiktoken counts stand in for Brave's own token counts.
     return t.ok * BRAVE_ANSWERS_PER_CALL + (t.tok_in + t.tok_out) * BRAVE_ANSWERS_PER_TOKEN;
   }
