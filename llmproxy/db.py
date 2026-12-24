@@ -3,7 +3,7 @@ import re
 from datetime import datetime, timezone
 from os import getenv
 
-from sqlalchemy import DateTime, Integer, String, Text, inspect, text
+from sqlalchemy import BigInteger, DateTime, Integer, String, Text, inspect, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -63,6 +63,24 @@ class Setting(Base):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ClaudeCodeTokenUsage(Base):
+    """Hourly non-cached token counts pushed by Claude Code's statusLine hook.
+
+    Keyed by ``(host, session_id, bucket_start)`` with absolute per-hour totals
+    for that session so retries, out-of-order deliveries, and backfills are
+    idempotent (upsert keeps the max per counter).
+    """
+
+    __tablename__ = "claude_code_token_usage"
+
+    host: Mapped[str] = mapped_column(String(128), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    bucket_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True, index=True)
+    tok_in: Mapped[int] = mapped_column(BigInteger, default=0)
+    tok_out: Mapped[int] = mapped_column(BigInteger, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 

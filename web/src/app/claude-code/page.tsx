@@ -4,27 +4,75 @@ import { useCallback, useEffect, useState } from "react";
 import { deleteClaudeCodeToken, fetchClaudeCode, saveClaudeCodeToken } from "@/lib/api";
 import {
   WINDOW_LABELS,
+  computeTokenIntensity,
+  computeWindowPace,
+  formatCompactTok,
+  formatPaceBadge,
+  formatPaceDetail,
+  formatTokenIntensityLine,
   formatWindowPill,
   isProxyLimitRejected,
   mergeUsageWindows,
   timestampMs,
   windowTone,
   type MergedWindow,
+  type PaceStatus,
 } from "@/lib/claude-code";
-import type { ClaudeCodeInfo, ClaudeCodeStatus, ClaudeCodeStatusline } from "@/lib/types";
+import type { ClaudeCodeInfo, ClaudeCodeStatus, ClaudeCodeStatusline, ClaudeCodeTokenBucket } from "@/lib/types";
 import { formatAge, formatDate } from "@/lib/utils";
 import StatusBadge from "@/components/StatusBadge";
 
 const REFRESH_MS = 30_000;
 
-function Pill({ tone, children }: { tone: "green" | "amber" | "red" | "zinc"; children: React.ReactNode }) {
-  const colors = {
+type PillTone = "green" | "blue" | "amber" | "red" | "zinc";
+
+function Pill({ tone, children }: { tone: PillTone; children: React.ReactNode }) {
+  const colors: Record<PillTone, string> = {
     green: "bg-green-100 text-green-800",
+    blue: "bg-sky-100 text-sky-800",
     amber: "bg-amber-100 text-amber-800",
     red: "bg-red-100 text-red-800",
     zinc: "bg-zinc-100 text-zinc-600",
-  }[tone];
-  return <span className={`inline-block px-2 py-0.5 rounded text-xs font-medium ${colors}`}>{children}</span>;
+  };
+  return <span className={`inline-block px-2 py-0.5 rounded text-xs font-medium ${colors[tone]}`}>{children}</span>;
+}
+
+function pacePillTone(status: PaceStatus): PillTone {
+  switch (status) {
+    case "under":
+      return "blue";
+    case "on_pace":
+      return "green";
+    case "over":
+      return "amber";
+    case "at_limit":
+      return "red";
+  }
+}
+
+function barFillClass(paceStatus: PaceStatus | null, fallbackTone: "green" | "amber" | "red" | "zinc"): string {
+  if (paceStatus !== null) {
+    switch (paceStatus) {
+      case "under":
+        return "bg-sky-500";
+      case "on_pace":
+        return "bg-emerald-500";
+      case "over":
+        return "bg-amber-500";
+      case "at_limit":
+        return "bg-red-500";
+    }
+  }
+  switch (fallbackTone) {
+    case "red":
+      return "bg-red-500";
+    case "amber":
+      return "bg-amber-500";
+    case "green":
+      return "bg-emerald-500";
+    default:
+      return "bg-zinc-400";
+  }
 }
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
@@ -53,22 +101,113 @@ function AuthSource({ source }: { source: string | null | undefined }) {
   );
 }
 
+function WindowCard({
+  w,
+  now,
+  tokenBuckets,
+}: {
+  w: MergedWindow;
+  now: number;
+  tokenBuckets: ClaudeCodeTokenBucket[];
+}) {
+  // The window has started again since this reading, so its figure is out of date.
+  const reset = w.resets_at !== null && timestampMs(w.resets_at) <= now;
+  const pace = reset ? null : computeWindowPace(w, now);
+  const intensity = !reset && w.name === "seven_day" ? computeTokenIntensity(tokenBuckets, w, now) : null;
+  const usageTone = windowTone(w.status, w.utilization);
+  const showBar = !reset && w.utilization !== null;
+  const fillPct = showBar ? Math.min(100, Math.max(0, w.utilization! * 100)) : 0;
+  const elapsedPct = pace ? Math.min(100, Math.max(0, pace.elapsed * 100)) : null;
+
+  return (
+    <div className="py-3 first:pt-0 last:pb-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-medium text-zinc-800">{WINDOW_LABELS[w.name] ?? w.name}</span>
+          {reset ? (
+            <Pill tone="zinc">reset</Pill>
+          ) : (
+            <Pill tone={usageTone}>{formatWindowPill(w.status, w.utilization)}</Pill>
+          )}
+          {pace && <Pill tone={pacePillTone(pace.status)}>{formatPaceBadge(pace)}</Pill>}
+        </div>
+        <span className="text-xs text-zinc-400 whitespace-nowrap" title={formatDate(w.seen_at)}>
+          {sourceLabel(w)}, {formatAge(w.seen_at, now)}
+        </span>
+      </div>
+
+      {showBar && (
+        <div className="mt-2.5 mb-1.5 relative h-2.5 w-full rounded-full bg-zinc-100">
+          <div
+            className={`h-full rounded-full ${barFillClass(pace?.status ?? null, usageTone)}`}
+            style={{ width: `${fillPct}%` }}
+          />
+          {elapsedPct !== null && (
+            <div
+              className="absolute -top-1 h-4.5 w-0.5 -translate-x-1/2 rounded-full bg-zinc-700"
+              style={{ left: `${elapsedPct}%` }}
+              title={`Pro-rata target: ${Math.round(elapsedPct)}% elapsed`}
+            />
+          )}
+        </div>
+      )}
+
+      <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 text-xs text-zinc-500">
+        <div>
+          {pace ? (
+            <>
+              <span>{formatPaceDetail(pace)}</span>
+              <span className="text-zinc-400"> · pro rata {Math.round(pace.elapsed * 100)}%</span>
+            </>
+          ) : reset ? (
+            <span className="text-zinc-400">Window rolled over since this reading</span>
+          ) : null}
+        </div>
+        <div className="text-zinc-400 whitespace-nowrap">
+          {w.resets_at === null
+            ? "—"
+            : reset
+              ? `reset ${formatDate(w.resets_at)}`
+              : `resets ${formatDate(w.resets_at)}`}
+        </div>
+      </div>
+
+      {intensity && (
+        <div
+          className="mt-1.5 text-xs text-zinc-600"
+          title={
+            intensity.tokPerPct !== null
+              ? `Claude Code hook fresh tokens (input + cache write + output) since local midnight. Calibrated from ${formatCompactTok(intensity.tokensInWindow)} tokens in this window (~${formatCompactTok(intensity.tokPerPct)} tok per 1%).`
+              : "Claude Code hook fresh tokens (input + cache write + output) since local midnight."
+          }
+        >
+          {formatTokenIntensityLine(intensity)}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function SubscriptionUsage({
   status,
   statusline,
+  tokenBuckets,
 }: {
   status: ClaudeCodeStatus | null;
   statusline: ClaudeCodeStatusline | null;
+  tokenBuckets: ClaudeCodeTokenBucket[];
 }) {
   const now = Date.now();
   const windows = mergeUsageWindows(status, statusline);
   const limit = status?.rate_limit;
   const overallRejected = isProxyLimitRejected(status, now);
+  const hasSevenDay = windows.some((w) => w.name === "seven_day" && !(w.resets_at !== null && timestampMs(w.resets_at) <= now));
+  const fallbackIntensity = !hasSevenDay ? computeTokenIntensity(tokenBuckets, null, now) : null;
 
   return (
     <div>
       {overallRejected && limit && (
-        <div className="mb-2 text-sm">
+        <div className="mb-3 text-sm">
           <Pill tone="red">rejected</Pill>
           <span className="ml-2 text-xs text-zinc-400">
             proxy, {formatAge(limit.seen_at, now)} ({formatDate(limit.seen_at)})
@@ -77,38 +216,11 @@ function SubscriptionUsage({
       )}
 
       {windows.length > 0 ? (
-        <table className="w-full text-sm">
-          <tbody>
-            {windows.map((w) => {
-              // The window has started again since this reading, so its figure is out of date.
-              const reset = w.resets_at !== null && timestampMs(w.resets_at) <= now;
-              return (
-                <tr key={w.name} className="border-b border-zinc-100 last:border-0">
-                  <td className="pr-4 py-1.5 text-zinc-700 font-medium">{WINDOW_LABELS[w.name] ?? w.name}</td>
-                  <td className="pr-4 py-1.5 whitespace-nowrap">
-                    {reset ? (
-                      <Pill tone="zinc">reset</Pill>
-                    ) : (
-                      <Pill tone={windowTone(w.status, w.utilization)}>
-                        {formatWindowPill(w.status, w.utilization)}
-                      </Pill>
-                    )}
-                  </td>
-                  <td className="pr-4 py-1.5 text-zinc-500 whitespace-nowrap">
-                    {w.resets_at === null
-                      ? "—"
-                      : reset
-                        ? `reset ${formatDate(w.resets_at)}`
-                        : `resets ${formatDate(w.resets_at)}`}
-                  </td>
-                  <td className="py-1.5 text-xs text-zinc-400 text-right whitespace-nowrap" title={formatDate(w.seen_at)}>
-                    {sourceLabel(w)}, {formatAge(w.seen_at, now)}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        <div className="divide-y divide-zinc-100">
+          {windows.map((w) => (
+            <WindowCard key={w.name} w={w} now={now} tokenBuckets={tokenBuckets} />
+          ))}
+        </div>
       ) : limit && !overallRejected ? (
         <div className="py-1 text-sm">
           <Pill tone={windowTone(limit.status, limit.utilization)}>{limit.status}</Pill>
@@ -120,7 +232,11 @@ function SubscriptionUsage({
         <p className="text-sm text-zinc-400">No subscription usage readings yet.</p>
       ) : null}
 
-      <div className="mt-3 pt-2 border-t border-zinc-100 text-xs text-zinc-400 space-y-1">
+      {fallbackIntensity && (
+        <div className="mt-2 text-xs text-zinc-600">{formatTokenIntensityLine(fallbackIntensity)}</div>
+      )}
+
+      <div className="mt-3 pt-2.5 border-t border-zinc-100 text-xs text-zinc-400 space-y-1">
         {statusline ? (
           <div>
             Statusline hook: last reported {formatAge(statusline.seen_at, now)} ({formatDate(statusline.seen_at)})
@@ -136,8 +252,8 @@ function SubscriptionUsage({
           </div>
         )}
         <div>
-          Each window combines the freshest reading from the Claude Code statusline hook and the proxy&apos;s own{" "}
-          <span className="font-mono">anthropic/</span> calls.
+          The vertical bar marker shows even pro-rata pace at the current time. Token intensity uses Claude Code hook
+          fresh tokens (non-cached input + cache writes + output) averaged over wall-clock minutes since local midnight.
         </div>
       </div>
     </div>
@@ -262,7 +378,7 @@ export default function ClaudeCodePage() {
         {data === null ? (
           <p className="text-sm text-zinc-400">Loading…</p>
         ) : (
-          <SubscriptionUsage status={data.status} statusline={data.statusline} />
+          <SubscriptionUsage status={data.status} statusline={data.statusline} tokenBuckets={data.token_buckets ?? []} />
         )}
       </section>
 

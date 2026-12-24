@@ -48,12 +48,35 @@ async function info(): Promise<NextResponse> {
   const status = parseJson(rows.find((r) => r.key === STATUS_KEY)?.value);
   const statusline = parseJson(rows.find((r) => r.key === STATUSLINE_KEY)?.value);
   const value = typeof token?.value === "string" ? token.value.trim() : "";
+
+  let tokenBuckets: { bucket_start: string; tok_in: number; tok_out: number }[] = [];
+  try {
+    const bucketRes = await pool.query(
+      `SELECT bucket_start,
+              COALESCE(SUM(tok_in), 0)::bigint AS tok_in,
+              COALESCE(SUM(tok_out), 0)::bigint AS tok_out
+       FROM claude_code_token_usage
+       WHERE bucket_start >= now() - interval '8 days'
+       GROUP BY bucket_start
+       ORDER BY bucket_start ASC`
+    );
+    tokenBuckets = bucketRes.rows.map((r) => ({
+      bucket_start: r.bucket_start instanceof Date ? r.bucket_start.toISOString() : String(r.bucket_start),
+      tok_in: Number(r.tok_in) || 0,
+      tok_out: Number(r.tok_out) || 0,
+    }));
+  } catch (err) {
+    // Table is created by the proxy at startup; keep serving the rest of the page until then.
+    if ((err as { code?: string } | null)?.code !== "42P01") throw err;
+  }
+
   return NextResponse.json({
     token: value
       ? { saved: true, masked: mask(value), saved_at: token.updated_at }
       : { saved: false, masked: null, saved_at: null },
     status,
     statusline,
+    token_buckets: tokenBuckets,
   });
 }
 

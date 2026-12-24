@@ -197,10 +197,17 @@ export interface ClaudeCodeStatus {
   };
 }
 
+export interface ClaudeCodeTokenBucket {
+  bucket_start: string;
+  tok_in: number;
+  tok_out: number;
+}
+
 export interface ClaudeCodeInfo {
   token: { saved: boolean; masked: string | null; saved_at: string | null };
   status: ClaudeCodeStatus | null;
   statusline: ClaudeCodeStatusline | null;
+  token_buckets?: ClaudeCodeTokenBucket[];
 }
 
 export interface RestCacheSetting {

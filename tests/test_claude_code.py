@@ -28,6 +28,7 @@ from starlette.requests import Request
 
 import llmproxy.app as app_module
 import llmproxy.claude_code as cc
+import llmproxy.db as db_module
 import llmproxy.models as models_module
 import llmproxy.settings as settings_module
 from llmproxy.db import Base
@@ -1089,12 +1090,20 @@ def test_statusline_script_helpers_and_sync_wrap(tmp_path, monkeypatch):
         "model": {"id": "claude-opus-5-6", "display_name": "Opus"},
     }
 
-    # Dedup, retry cooldown, and session pruning.
-    session_state = {"last_sent_at": 1000.0, "last_rate_limits": extracted, "last_attempt_at": 1000.0, "last_attempt_rate_limits": extracted}
-    assert not mod.should_send(session_state, extracted, now=1030.0, min_interval=60.0, retry_cooldown=15.0)
-    assert mod.should_send(session_state, extracted, now=1061.0, min_interval=60.0, retry_cooldown=15.0)
+    # Dedup, throttle while active, retry cooldown, and session pruning.
+    session_state = {"last_sent_at": 1000.0, "last_rate_limits": extracted, "last_attempt_at": 1000.0, "last_transcript_fp": "fp1"}
+    # Fingerprint changing every refresh with fixed limits still respects min_interval (60 s) and retry_cooldown (15 s).
+    assert not mod.should_send(session_state, extracted, now=1005.0, min_interval=60.0, retry_cooldown=15.0, transcript_fp="fp2")
+    assert not mod.should_send(session_state, extracted, now=1030.0, min_interval=60.0, retry_cooldown=15.0, transcript_fp="fp3")
+    assert mod.should_send(session_state, extracted, now=1061.0, min_interval=60.0, retry_cooldown=15.0, transcript_fp="fp4")
+    # Changed limits respect retry_cooldown, then send immediately without waiting for min_interval.
     changed = {"five_hour": {"used_percentage": 1.0, "resets_at": 1798140000}}
-    assert mod.should_send(session_state, changed, now=1001.0, min_interval=60.0, retry_cooldown=15.0)
+    assert not mod.should_send(session_state, changed, now=1005.0, min_interval=60.0, retry_cooldown=15.0, transcript_fp="fp1")
+    assert mod.should_send(session_state, changed, now=1016.0, min_interval=60.0, retry_cooldown=15.0, transcript_fp="fp1")
+    # No rate limits and unchanged transcript does not send even after min_interval.
+    no_limits_state = {"last_sent_at": 1000.0, "last_rate_limits": {}, "last_attempt_at": 1000.0, "last_transcript_fp": "fp1"}
+    assert not mod.should_send(no_limits_state, {}, now=1100.0, min_interval=60.0, retry_cooldown=15.0, transcript_fp="fp1")
+    assert mod.should_send(no_limits_state, {}, now=1100.0, min_interval=60.0, retry_cooldown=15.0, transcript_fp="fp2")
 
     pruned = mod.prune_sessions(
         {"fresh": {"last_attempt_at": 100000.0}, "old": {"last_attempt_at": 1000.0}},
@@ -1169,9 +1178,313 @@ def test_statusline_script_helpers_and_sync_wrap(tmp_path, monkeypatch):
         assert received[0]["body"]["host"] == "test-host"
         assert received[0]["body"]["rate_limits"]["five_hour"]["used_percentage"] == 60.0
         assert received[1]["body"]["rate_limits"]["five_hour"]["used_percentage"] == 20.0
+
+        # Transcript parsing: deduplicates streaming message.id, excludes cache_read, includes subagents,
+        # and --backfill groups main + subagent files under the parent session_id.
+        projects = tmp_path / "projects" / "proj-a"
+        sub_dir = projects / "sess-x" / "subagents"
+        sub_dir.mkdir(parents=True)
+        now_dt = datetime.now(UTC).replace(minute=15, second=0, microsecond=0)
+        ts1 = now_dt.isoformat().replace("+00:00", "Z")
+        ts2 = (now_dt + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+        main_jsonl = projects / "sess-x.jsonl"
+        main_jsonl.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "timestamp": ts1,
+                            "message": {
+                                "id": "msg_1",
+                                "usage": {
+                                    "input_tokens": 10,
+                                    "cache_creation_input_tokens": 500,
+                                    "cache_read_input_tokens": 99999,
+                                    "output_tokens": 20,
+                                },
+                            },
+                        }
+                    ),
+                    # Streaming update for the same msg_1 with final higher output_tokens.
+                    json.dumps(
+                        {
+                            "timestamp": ts1,
+                            "message": {
+                                "id": "msg_1",
+                                "usage": {
+                                    "input_tokens": 10,
+                                    "cache_creation_input_tokens": 500,
+                                    "cache_read_input_tokens": 99999,
+                                    "output_tokens": 200,
+                                },
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (sub_dir / "agent-1.jsonl").write_text(
+            json.dumps(
+                {
+                    "timestamp": ts2,
+                    "message": {
+                        "id": "msg_sub",
+                        "usage": {"input_tokens": 5, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 50000, "output_tokens": 50},
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        buckets = mod.extract_transcript_token_buckets(mod.collect_session_transcript_files(main_jsonl), now=now_dt + timedelta(minutes=20))
+        assert len(buckets) == 1
+        assert buckets[0]["tok_in"] == 615  # (10 + 500) + (5 + 100); cache_read excluded
+        assert buckets[0]["tok_out"] == 250  # 200 (deduped) + 50
+
+        received.clear()
+        sessions_sent, buckets_sent, tokens_total = mod.run_backfill(
+            f"http://127.0.0.1:{server.server_port}/claude-code/statusline",
+            host="test-host",
+            projects_dir=tmp_path / "projects",
+            days=8,
+        )
+        assert (sessions_sent, buckets_sent, tokens_total) == (1, 1, 865)
+        assert len(received) == 1
+        assert received[0]["body"]["session_id"] == "sess-x"
+        assert received[0]["body"]["token_buckets"][0]["tok_in"] == 615
+
+        # Finding 3: a message straddling an hour boundary stays in its earliest hour with the larger counts.
+        straddle_file = tmp_path / "straddle.jsonl"
+        straddle_t1 = datetime(2026, 12, 24, 10, 59, 58, tzinfo=UTC)
+        straddle_t2 = datetime(2026, 12, 24, 11, 0, 3, tzinfo=UTC)
+        straddle_file.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "timestamp": straddle_t1.isoformat().replace("+00:00", "Z"),
+                            "message": {"id": "msg_straddle", "usage": {"input_tokens": 100, "output_tokens": 10}},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "timestamp": straddle_t2.isoformat().replace("+00:00", "Z"),
+                            "message": {"id": "msg_straddle", "usage": {"input_tokens": 100, "output_tokens": 250}},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        straddle_buckets = mod.extract_transcript_token_buckets([straddle_file], now=straddle_t2 + timedelta(minutes=5))
+        assert straddle_buckets == [{"bucket_start": "2026-12-24T10:00:00+00:00", "tok_in": 100, "tok_out": 250}]
+
+        # Finding 2: >150 hourly buckets -> run_backfill chunks 150 + 50; live send_and_record sends newest 150.
+        long_projects = tmp_path / "long_projects" / "proj-long"
+        long_projects.mkdir(parents=True)
+        long_file = long_projects / "sess-long.jsonl"
+        base_hour = datetime.now(UTC).replace(minute=5, second=0, microsecond=0) - timedelta(hours=199)
+        long_lines = [
+            json.dumps(
+                {
+                    "timestamp": (base_hour + timedelta(hours=i)).isoformat().replace("+00:00", "Z"),
+                    "message": {"id": f"m_{i}", "usage": {"input_tokens": 10, "output_tokens": 5}},
+                }
+            )
+            for i in range(200)
+        ]
+        long_file.write_text("\n".join(long_lines) + "\n", encoding="utf-8")
+
+        received.clear()
+        s_cnt, b_cnt, t_cnt = mod.run_backfill(
+            f"http://127.0.0.1:{server.server_port}/claude-code/statusline",
+            host="test-host",
+            projects_dir=tmp_path / "long_projects",
+            days=10,
+        )
+        assert (s_cnt, b_cnt, t_cnt) == (1, 200, 3000)
+        assert [len(r["body"]["token_buckets"]) for r in received] == [150, 50]
+
+        received.clear()
+        ok_live = mod.send_and_record(
+            f"http://127.0.0.1:{server.server_port}/claude-code/statusline",
+            {"host": "test-host"},
+            tmp_path / "live-state.json",
+            session_id="sess-long",
+            transcript_path=long_file,
+            transcript_fp="fp-long",
+            timeout_s=5.0,
+        )
+        assert ok_live is True
+        assert len(received) == 1
+        assert len(received[0]["body"]["token_buckets"]) == 150
+        # Newest 150 hours kept (ends with the latest hour).
+        expected_last_hour = (base_hour + timedelta(hours=199)).replace(minute=0).isoformat()
+        assert received[0]["body"]["token_buckets"][-1]["bucket_start"] == expected_last_hour
+
+        # Finding 4: shared message.id across an older original session and a newer forked session is counted once.
+        import os
+
+        fork_projects = tmp_path / "fork_projects" / "proj-f"
+        fork_projects.mkdir(parents=True)
+        fork_ts = datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat().replace("+00:00", "Z")
+        orig_file = fork_projects / "sess-orig.jsonl"
+        fork_file = fork_projects / "sess-fork.jsonl"
+        orig_file.write_text(
+            json.dumps({"timestamp": fork_ts, "message": {"id": "shared_msg", "usage": {"input_tokens": 100, "output_tokens": 50}}}) + "\n",
+            encoding="utf-8",
+        )
+        fork_file.write_text(
+            "\n".join(
+                [
+                    json.dumps({"timestamp": fork_ts, "message": {"id": "shared_msg", "usage": {"input_tokens": 100, "output_tokens": 50}}}),
+                    json.dumps({"timestamp": fork_ts, "message": {"id": "fork_only", "usage": {"input_tokens": 20, "output_tokens": 10}}}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        now_ts = time.time()
+        os.utime(orig_file, (now_ts - 60, now_ts - 60))
+        os.utime(fork_file, (now_ts, now_ts))
+
+        received.clear()
+        s_cnt, b_cnt, t_cnt = mod.run_backfill(
+            f"http://127.0.0.1:{server.server_port}/claude-code/statusline",
+            host="test-host",
+            projects_dir=tmp_path / "fork_projects",
+            days=8,
+        )
+        assert (s_cnt, b_cnt, t_cnt) == (2, 2, 180)
+        by_session = {r["body"]["session_id"]: r["body"]["token_buckets"][0] for r in received}
+        assert by_session["sess-orig"]["tok_in"] == 100 and by_session["sess-orig"]["tok_out"] == 50
+        assert by_session["sess-fork"]["tok_in"] == 20 and by_session["sess-fork"]["tok_out"] == 10
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_statusline_token_buckets_idempotent_upsert(settings_db, monkeypatch):
+    from sqlalchemy import select
+
+    monkeypatch.setattr(db_module, "SessionLocal", settings_db)
+    monkeypatch.setattr(cc, "_statusline", {})
+    hour_iso = datetime.now(UTC).replace(minute=30, second=0, microsecond=0).isoformat()
+    expected_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+
+    transport = httpx.ASGITransport(app=app_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Pure token-bucket post (no rate_limits) is accepted and stored truncated to the hour.
+        r1 = await client.post(
+            "/claude-code/statusline",
+            json={
+                "host": "luke",
+                "session_id": "sess-1",
+                "token_buckets": [
+                    {"bucket_start": hour_iso, "tok_in": 1000, "tok_out": 250},
+                    {"bucket_start": hour_iso, "tok_in": 1500, "tok_out": 200},  # duplicate hour in same batch
+                    {"bucket_start": "2020-01-01T00:00:00Z", "tok_in": 999, "tok_out": 999},  # >30d old dropped
+                    {"bucket_start": hour_iso, "tok_in": -5, "tok_out": 10},  # negative dropped
+                ],
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json() == {"recorded": True, "buckets_recorded": 1}
+
+        # Out-of-order smaller reading does not regress stored max; larger reading advances it.
+        r2 = await client.post(
+            "/claude-code/statusline",
+            json={
+                "host": "luke",
+                "session_id": "sess-1",
+                "token_buckets": [{"bucket_start": hour_iso, "tok_in": 500, "tok_out": 400}],
+            },
+        )
+        assert r2.status_code == 200
+
+    async with settings_db() as session:
+        rows = (await session.execute(select(db_module.ClaudeCodeTokenUsage))).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].host == "luke" and rows[0].session_id == "sess-1"
+        assert rows[0].bucket_start.replace(tzinfo=UTC) == expected_hour
+        assert rows[0].tok_in == 1500
+        assert rows[0].tok_out == 400
+
+
+@pytest.mark.asyncio
+async def test_statusline_partial_failure_handling(env, monkeypatch):  # noqa: ARG001
+    future_reset = int((datetime.now(UTC) + timedelta(hours=3)).timestamp())
+    hour_iso = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
+    upsert_calls: list[tuple] = []
+
+    async def failing_upsert(host, session_id, buckets):
+        upsert_calls.append((host, session_id, buckets))
+        raise RuntimeError("bucket db down")
+
+    monkeypatch.setattr(cc, "upsert_token_buckets", failing_upsert)
+    transport = httpx.ASGITransport(app=app_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Fresh rate limits saved, bucket upsert fails -> 200 with recorded=True and buckets_error=True.
+        r1 = await client.post(
+            "/claude-code/statusline",
+            json={
+                "host": "luke",
+                "session_id": "s1",
+                "rate_limits": {"five_hour": {"used_percentage": 40, "resets_at": future_reset}},
+                "token_buckets": [{"bucket_start": hour_iso, "tok_in": 100, "tok_out": 50}],
+            },
+        )
+        assert r1.status_code == 200
+        body1 = r1.json()
+        assert body1["recorded"] is True
+        assert body1["buckets_error"] is True
+        assert body1["statusline"]["windows"]["five_hour"]["utilization"] == 0.4
+
+        # Stale limits + failing bucket upsert -> 503 (nothing was saved).
+        r2 = await client.post(
+            "/claude-code/statusline",
+            json={
+                "host": "luke",
+                "session_id": "s1",
+                "rate_limits": {"five_hour": {"used_percentage": 20, "resets_at": future_reset}},
+                "token_buckets": [{"bucket_start": hour_iso, "tok_in": 100, "tok_out": 50}],
+            },
+        )
+        assert r2.status_code == 503
+
+        # Absent limits + failing bucket upsert -> 503.
+        r3 = await client.post(
+            "/claude-code/statusline",
+            json={
+                "host": "luke",
+                "session_id": "s1",
+                "token_buckets": [{"bucket_start": hour_iso, "tok_in": 100, "tok_out": 50}],
+            },
+        )
+        assert r3.status_code == 503
+
+        # record_statusline failing -> 503 and upsert_token_buckets is not called.
+        upsert_calls.clear()
+
+        async def failing_record(payload):  # noqa: ARG001
+            raise RuntimeError("settings db down")
+
+        monkeypatch.setattr(cc, "record_statusline", failing_record)
+        r4 = await client.post(
+            "/claude-code/statusline",
+            json={
+                "host": "luke",
+                "session_id": "s1",
+                "rate_limits": {"five_hour": {"used_percentage": 50, "resets_at": future_reset}},
+                "token_buckets": [{"bucket_start": hour_iso, "tok_in": 100, "tok_out": 50}],
+            },
+        )
+        assert r4.status_code == 503
+        assert upsert_calls == []
 
 
 def test_anthropic_models_from_models_dev():

@@ -48,8 +48,12 @@ from claude_agent_sdk import (
 )
 from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import delete, func
+from sqlalchemy.dialects import postgresql, sqlite
 
+from . import db
 from .constants import PACKAGE_NAME
+from .db import ClaudeCodeTokenUsage
 from .errors import error_response
 from .messages import content_to_text
 from .openai import build_openai_done_chunk, build_openai_response, build_openai_stream_chunk, build_openai_usage_chunk
@@ -78,6 +82,11 @@ _STATUSLINE_META_KEYS = ("host", "claude_code_version", "model")
 # Keep rolled-over windows for 8 days (longer than the weekly window) so the
 # dashboard's "reset" pill still shows briefly before dead windows drop off.
 _STATUSLINE_WINDOW_MAX_AGE = timedelta(days=8)
+_MAX_TOKEN_BUCKETS_PER_POST = 200
+_MAX_BUCKET_TOKENS = 10**12
+_TOKEN_BUCKET_MAX_AGE = timedelta(days=30)
+_TOKEN_BUCKET_MAX_FUTURE = timedelta(hours=2)
+_TOKEN_USAGE_RETENTION = timedelta(days=90)
 
 router = APIRouter()
 # How long a token read from the database is reused before reading it again.
@@ -862,6 +871,75 @@ def parse_statusline_payload(payload: dict[str, Any], *, now: str | None = None)
     return windows, meta
 
 
+def _clean_nonneg_int(value: Any, *, limit: int = _MAX_BUCKET_TOKENS) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0 or value > limit:
+        return None
+    return value
+
+
+def parse_token_buckets(payload: dict[str, Any], *, now: datetime | None = None) -> tuple[str, str, list[tuple[datetime, int, int]]]:
+    """Extract sanitized hourly ``(bucket_start, tok_in, tok_out)`` tuples from a statusline POST."""
+    raw_buckets = payload.get("token_buckets")
+    if not isinstance(raw_buckets, list) or not raw_buckets:
+        return "", "", []
+    now_dt = now or datetime.now(UTC)
+    host = _clean_short_str(payload.get("host")) or "unknown"
+    session_id = _clean_short_str(payload.get("session_id")) or "default"
+    by_hour: dict[datetime, tuple[int, int]] = {}
+    for item in raw_buckets[:_MAX_TOKEN_BUCKETS_PER_POST]:
+        if not isinstance(item, dict):
+            continue
+        parsed_ts = _parse_iso_utc(item.get("bucket_start"))
+        if parsed_ts is None:
+            continue
+        bucket_start = parsed_ts.replace(minute=0, second=0, microsecond=0)
+        if now_dt - bucket_start > _TOKEN_BUCKET_MAX_AGE or bucket_start - now_dt > _TOKEN_BUCKET_MAX_FUTURE:
+            continue
+        tok_in = _clean_nonneg_int(item.get("tok_in", 0))
+        tok_out = _clean_nonneg_int(item.get("tok_out", 0))
+        if tok_in is None or tok_out is None or (tok_in == 0 and tok_out == 0):
+            continue
+        prev = by_hour.get(bucket_start)
+        if prev is None:
+            by_hour[bucket_start] = (tok_in, tok_out)
+        else:
+            by_hour[bucket_start] = (max(prev[0], tok_in), max(prev[1], tok_out))
+    return host, session_id, [(ts, ti, to) for ts, (ti, to) in sorted(by_hour.items())]
+
+
+async def upsert_token_buckets(host: str, session_id: str, buckets: list[tuple[datetime, int, int]]) -> int:
+    """Idempotently upsert hourly non-cached token totals per ``(host, session_id, bucket_start)``."""
+    if not buckets:
+        return 0
+    now = datetime.now(UTC)
+    rows = [
+        {"host": host, "session_id": session_id, "bucket_start": bucket_start, "tok_in": tok_in, "tok_out": tok_out, "updated_at": now}
+        for bucket_start, tok_in, tok_out in buckets
+    ]
+    async with db.SessionLocal() as session:
+        dialect = session.bind.dialect.name
+        if dialect == "postgresql":
+            insert = postgresql.insert
+            max_fn = func.greatest
+        else:
+            insert = sqlite.insert
+            max_fn = func.max
+        stmt = insert(ClaudeCodeTokenUsage).values(rows)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[ClaudeCodeTokenUsage.host, ClaudeCodeTokenUsage.session_id, ClaudeCodeTokenUsage.bucket_start],
+            set_={
+                "tok_in": max_fn(ClaudeCodeTokenUsage.tok_in, stmt.excluded.tok_in),
+                "tok_out": max_fn(ClaudeCodeTokenUsage.tok_out, stmt.excluded.tok_out),
+                "updated_at": stmt.excluded.updated_at,
+            },
+        )
+        await session.execute(stmt)
+        await session.commit()
+    return len(rows)
+
+
 async def record_statusline(payload: dict[str, Any], *, now: str | None = None) -> tuple[bool, str | None, dict[str, Any] | None]:
     """Merge valid statusline ``rate_limits`` windows into memory and the ``settings`` table.
 
@@ -900,7 +978,7 @@ async def record_statusline(payload: dict[str, Any], *, now: str | None = None) 
 
 @router.post("/claude-code/statusline")
 async def ingest_statusline(request: Request) -> JSONResponse:
-    """Ingest Claude Code's ``statusLine`` stdin JSON to keep subscription usage fresh."""
+    """Ingest Claude Code's ``statusLine`` stdin JSON (rate limits and/or hourly token buckets)."""
     raw = await _read_capped(request, _MAX_STATUSLINE_BODY_BYTES)
     if raw is None:
         return JSONResponse(status_code=status.HTTP_413_CONTENT_TOO_LARGE, content={"error": "Statusline payload too large"})
@@ -910,14 +988,34 @@ async def ingest_statusline(request: Request) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": "Expected a JSON object"})
     if not isinstance(payload, dict):
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": "Expected a JSON object"})
+    host, session_id, buckets = parse_token_buckets(payload)
     try:
         recorded, reason, snapshot = await record_statusline(payload)
     except Exception as exception:  # noqa: BLE001
         LOGGER.warning("Saving the Claude Code statusline failed: %s", exception)
         return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"error": "Failed to persist statusline reading"})
-    if not recorded:
+
+    buckets_recorded = 0
+    buckets_error = False
+    if buckets:
+        try:
+            buckets_recorded = await asyncio.shield(upsert_token_buckets(host, session_id, buckets))
+        except Exception as exception:  # noqa: BLE001
+            LOGGER.warning("Saving Claude Code token buckets failed: %s", exception)
+            buckets_error = True
+
+    if buckets_error and not recorded:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"error": "Failed to persist token buckets"})
+    if not recorded and not buckets_recorded:
         return JSONResponse(status_code=status.HTTP_200_OK, content={"recorded": False, "reason": reason})
-    return JSONResponse(status_code=status.HTTP_200_OK, content={"recorded": True, "statusline": snapshot})
+    body: dict[str, Any] = {"recorded": True}
+    if snapshot is not None:
+        body["statusline"] = snapshot
+    if buckets_recorded:
+        body["buckets_recorded"] = buckets_recorded
+    if buckets_error:
+        body["buckets_error"] = True
+    return JSONResponse(status_code=status.HTTP_200_OK, content=body)
 
 
 def _rate_limit_json(info: RateLimitInfo, seen_at: str) -> dict[str, Any]:
@@ -987,6 +1085,13 @@ async def startup() -> None:
             _statusline["windows"] = pruned
         else:
             _statusline.clear()
+    try:
+        cutoff = datetime.now(UTC) - _TOKEN_USAGE_RETENTION
+        async with db.SessionLocal() as session:
+            await session.execute(delete(ClaudeCodeTokenUsage).where(ClaudeCodeTokenUsage.bucket_start < cutoff))
+            await session.commit()
+    except Exception as exception:  # noqa: BLE001
+        LOGGER.debug("Pruning old Claude Code token buckets skipped: %s", exception)
     token = await get_token()
     LOGGER.info(
         "anthropic via Claude Code: CLI %s (%s), config dir %s, max concurrency %d, token: %s",
