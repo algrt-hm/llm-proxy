@@ -34,3 +34,6 @@ filterwarnings = [
 
 [tool.ruff]
 line-length = 150
+
+[tool.ruff.per-file-target-version]
+"scripts/claude_statusline.py" = "py39"

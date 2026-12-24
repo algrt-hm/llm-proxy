@@ -1,8 +1,10 @@
 """anthropic via Claude Code (llmproxy/claude_code.py): request translation, outcomes, the chat handler, settings."""
 
+import ast
 import asyncio
 import json
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -214,6 +216,7 @@ def env(monkeypatch, tmp_path, store, traces):  # noqa: ARG001
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(cc, "_concurrency", cc._Concurrency())
     monkeypatch.setattr(cc, "_status", {})
+    monkeypatch.setattr(cc, "_statusline", {})
     waits: list[tuple[int, int]] = []
 
     async def fake_wait_before_retry(attempt, failure, model):  # noqa: ARG001
@@ -811,11 +814,364 @@ async def test_status_and_validation(env, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_startup_reloads_the_saved_status(env):
+    now = datetime.now(UTC)
+    fresh_reset = (now + timedelta(hours=3)).isoformat()
+    old_reset = (now - timedelta(days=9)).isoformat()
     env.store[cc.STATUS_KEY] = json.dumps({"last_success_at": "2026-12-01T00:00:00+00:00", "claude_code_version": "2.1.300"})
+    env.store[cc.STATUSLINE_KEY] = json.dumps(
+        {
+            "seen_at": now.isoformat(),
+            "host": "luke",
+            "windows": {
+                "five_hour": {"utilization": 0.25, "resets_at": fresh_reset, "seen_at": now.isoformat()},
+                "expired_window": {"utilization": 0.9, "resets_at": old_reset, "seen_at": old_reset},
+            },
+        }
+    )
     await cc.startup()
     assert cc._status["last_success_at"] == "2026-12-01T00:00:00+00:00"
+    assert cc._statusline["host"] == "luke"
+    assert list(cc._statusline["windows"].keys()) == ["five_hour"]
+    assert cc._statusline["windows"]["five_hour"]["utilization"] == 0.25
     assert cc.cli_version() == "2.1.300"
     assert (env.tmp_path / "claude" / "cwd").is_dir()
+
+    # If every saved statusline window is expired, startup clears _statusline rather than leaving an empty shell.
+    cc._statusline.clear()
+    env.store[cc.STATUSLINE_KEY] = json.dumps(
+        {
+            "seen_at": old_reset,
+            "host": "luke",
+            "windows": {"stale_only": {"utilization": 0.5, "resets_at": old_reset, "seen_at": old_reset}},
+        }
+    )
+    await cc.startup()
+    assert cc._statusline == {}
+
+
+# --- Statusline ingest --------------------------------------------------------------------
+
+
+def test_statusline_script_parses_as_python_39():
+    source = (Path(__file__).resolve().parents[1] / "scripts" / "claude_statusline.py").read_text(encoding="utf-8")
+    ast.parse(source, feature_version=(3, 9))
+
+
+@pytest.mark.asyncio
+async def test_statusline_ingest_and_merge(env):
+    now = int(time.time())
+    five_reset_1 = now + 3600
+    five_reset_2 = now + 7200
+    seven_reset = now + 86400
+    transport = httpx.ASGITransport(app=app_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        first = await client.post(
+            "/claude-code/statusline",
+            json={
+                "host": "luke",
+                "version": "2.1.346",
+                "model": {"id": "claude-opus-5-6", "display_name": "Claude Opus 5.6"},
+                "cwd": "/should/not/be/stored",
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 34.5, "resets_at": five_reset_1},
+                    "seven_day": {"used_percentage": 12, "resets_at": seven_reset},
+                },
+            },
+        )
+        assert first.status_code == 200
+        body = first.json()
+        assert body["recorded"] is True
+        assert body["statusline"]["host"] == "luke"
+        assert body["statusline"]["claude_code_version"] == "2.1.346"
+        assert body["statusline"]["model"] == "claude-opus-5-6"
+        assert "cwd" not in body["statusline"]
+        assert body["statusline"]["windows"]["five_hour"]["utilization"] == 0.345
+        assert body["statusline"]["windows"]["seven_day"]["utilization"] == 0.12
+        assert body["statusline"]["windows"]["five_hour"]["resets_at"].endswith("+00:00")
+
+        # Partial update with a newer reset replaces five_hour (even at lower utilization),
+        # keeps seven_day intact, and carries forward prior claude_code_version.
+        second = await client.post(
+            "/claude-code/statusline",
+            json={
+                "host": "bobafett",
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 0, "resets_at": five_reset_2},
+                },
+            },
+        )
+        assert second.status_code == 200
+        second_body = second.json()["statusline"]
+        windows = second_body["windows"]
+        assert windows["five_hour"]["utilization"] == 0.0
+        assert windows["five_hour"]["host"] == "bobafett"
+        assert windows["seven_day"]["utilization"] == 0.12
+        assert windows["seven_day"]["host"] == "luke"
+        assert second_body["claude_code_version"] == "2.1.346"
+
+        # A post omitting host and version still retains top-level metadata from earlier posts.
+        third = await client.post(
+            "/claude-code/statusline",
+            json={"rate_limits": {"five_hour": {"used_percentage": 10, "resets_at": five_reset_2}}},
+        )
+        assert third.status_code == 200
+        third_body = third.json()["statusline"]
+        assert third_body["host"] == "bobafett"
+        assert third_body["claude_code_version"] == "2.1.346"
+
+        # Null/empty rate_limits (fresh session before first turn) must not clobber saved data.
+        empty = await client.post("/claude-code/statusline", json={"rate_limits": None})
+        assert empty.status_code == 200
+        assert empty.json() == {"recorded": False, "reason": "no_rate_limits"}
+        assert json.loads(env.store[cc.STATUSLINE_KEY])["windows"]["seven_day"]["utilization"] == 0.12
+
+        # Exposed in /status.
+        app_module.app.state.provider_status = {}
+        status_resp = await client.get("/status")
+        assert status_resp.status_code == 200
+        assert status_resp.json()["claude_code"]["statusline"]["windows"]["five_hour"]["utilization"] == 0.1
+
+
+@pytest.mark.asyncio
+async def test_statusline_rejects_stale_and_prunes_expired(env):  # noqa: ARG001
+    now = datetime.now(UTC)
+    reset_t1 = int((now + timedelta(hours=3)).timestamp())
+    reset_t0 = int((now + timedelta(hours=1)).timestamp())
+    reset_t2 = int((now + timedelta(hours=8)).timestamp())
+
+    # Seed two expired windows (9 days past resets_at, and null resets_at 9 days past seen_at).
+    old_iso = (now - timedelta(days=9)).isoformat()
+    cc._statusline.update(
+        {
+            "seen_at": old_iso,
+            "host": "luke",
+            "windows": {
+                "expired_reset": {"utilization": 0.4, "resets_at": old_iso, "seen_at": old_iso},
+                "expired_null_reset": {"utilization": 0.3, "resets_at": None, "seen_at": old_iso},
+            },
+        }
+    )
+
+    transport = httpx.ASGITransport(app=app_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Fresh post records 60% and prunes both 9-day-old windows.
+        r1 = await client.post(
+            "/claude-code/statusline",
+            json={"rate_limits": {"five_hour": {"used_percentage": 60, "resets_at": reset_t1}}},
+        )
+        assert r1.status_code == 200
+        assert r1.json()["recorded"] is True
+        assert list(r1.json()["statusline"]["windows"].keys()) == ["five_hour"]
+
+        # Lower utilization for the same resets_at is stale and ignored.
+        r2 = await client.post(
+            "/claude-code/statusline",
+            json={"rate_limits": {"five_hour": {"used_percentage": 20, "resets_at": reset_t1}}},
+        )
+        assert r2.status_code == 200
+        assert r2.json() == {"recorded": False, "reason": "stale"}
+        assert cc._statusline["windows"]["five_hour"]["utilization"] == 0.6
+
+        # Earlier resets_at is stale and ignored even at higher utilization.
+        r3 = await client.post(
+            "/claude-code/statusline",
+            json={"rate_limits": {"five_hour": {"used_percentage": 95, "resets_at": reset_t0}}},
+        )
+        assert r3.status_code == 200
+        assert r3.json() == {"recorded": False, "reason": "stale"}
+        assert cc._statusline["windows"]["five_hour"]["utilization"] == 0.6
+
+        # Later resets_at (rolled over) with lower utilization is accepted.
+        r4 = await client.post(
+            "/claude-code/statusline",
+            json={"rate_limits": {"five_hour": {"used_percentage": 5, "resets_at": reset_t2}}},
+        )
+        assert r4.status_code == 200
+        assert r4.json()["recorded"] is True
+        assert cc._statusline["windows"]["five_hour"]["utilization"] == 0.05
+
+
+@pytest.mark.asyncio
+async def test_statusline_sanitizes_bug_52326_and_rejects_bad_input(env):  # noqa: ARG001
+    now = datetime.now(UTC)
+    future_epoch = int((now + timedelta(hours=3)).timestamp())
+    future_iso = (now + timedelta(days=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    transport = httpx.ASGITransport(app=app_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Bug #52326: resets_at epoch leaked into used_percentage; valid window still accepted,
+        # rounding artifact 100.4 clamps to 1.0, leaked epoch and huge ints are dropped (not 503).
+        huge = 10**400
+        resp = await client.post(
+            "/claude-code/statusline",
+            json={
+                "rate_limits": {
+                    "five_hour": {"used_percentage": future_epoch, "resets_at": future_epoch},
+                    "seven_day": {"used_percentage": 100.4, "resets_at": future_iso},
+                    "bad_bool": {"used_percentage": True, "resets_at": future_epoch},
+                    "bad_neg": {"used_percentage": -5, "resets_at": future_epoch},
+                    "../bad": {"used_percentage": 10, "resets_at": future_epoch},
+                }
+            },
+        )
+        assert resp.status_code == 200
+        windows = resp.json()["statusline"]["windows"]
+        assert list(windows.keys()) == ["seven_day"]
+        assert windows["seven_day"]["utilization"] == 1.0
+        assert windows["seven_day"]["resets_at"].endswith("+00:00")
+
+        # 400-digit ints in used_percentage / resets_at must not trigger OverflowError -> 503.
+        huge_body = f'{{"rate_limits":{{"five_hour":{{"used_percentage":{huge},"resets_at":{huge}}}}}}}'.encode()
+        huge_resp = await client.post("/claude-code/statusline", content=huge_body)
+        assert huge_resp.status_code == 200
+        assert huge_resp.json() == {"recorded": False, "reason": "no_rate_limits"}
+
+        # Malformed JSON: invalid text, non-object, 5000-digit int (ValueError), deeply nested array (RecursionError).
+        assert (await client.post("/claude-code/statusline", content=b"not json")).status_code == 400
+        assert (await client.post("/claude-code/statusline", json=[1, 2, 3])).status_code == 400
+        assert (await client.post("/claude-code/statusline", content=b'{"x":' + b"9" * 5000 + b"}")).status_code == 400
+        assert (await client.post("/claude-code/statusline", content=b"[" * 2000 + b"]" * 2000)).status_code == 400
+
+        # Oversized payloads: regular body, large Content-Length with tiny body, and chunked stream with no Content-Length.
+        assert (await client.post("/claude-code/statusline", content=b"x" * (65 * 1024))).status_code == 413
+        assert (await client.post("/claude-code/statusline", content=b"{}", headers={"content-length": "999999"})).status_code == 413
+
+        async def huge_chunks():
+            for _ in range(100):
+                yield b"a" * 1024
+
+        assert (await client.post("/claude-code/statusline", content=huge_chunks())).status_code == 413
+
+
+def test_statusline_script_helpers_and_sync_wrap(tmp_path, monkeypatch):
+    import importlib.util
+    import subprocess
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "claude_statusline.py"
+    spec = importlib.util.spec_from_file_location("claude_statusline", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    monkeypatch.delenv("LLM_PROXY_BASE_URL", raising=False)
+    monkeypatch.setenv("LLM_PROXY_URL", "http://proxy.test:6969/v1")
+    assert mod.resolve_endpoint() == "http://proxy.test:6969/claude-code/statusline"
+    assert mod.resolve_endpoint("") is None
+    assert mod.resolve_endpoint("http://other:6969/") == "http://other:6969/claude-code/statusline"
+    assert mod.resolve_endpoint("http://other:6969/claude-code/statusline") == "http://other:6969/claude-code/statusline"
+
+    extracted = mod.extract_rate_limits(
+        {
+            "rate_limits": {
+                "five_hour": {"used_percentage": 0, "resets_at": 1798140000},
+                "seven_day": {"used_percentage": 1798300000, "resets_at": 1798300000},
+                "overflow": {"used_percentage": 10**400, "resets_at": 10**400},
+            }
+        }
+    )
+    assert extracted == {"five_hour": {"used_percentage": 0.0, "resets_at": 1798140000}}
+
+    outgoing = mod.build_outgoing_payload(
+        {
+            "cwd": "/private/secret",
+            "version": "2.1.346",
+            "model": {"id": "claude-opus-5-6", "display_name": "Opus", "extra": "drop"},
+        },
+        extracted,
+        "luke",
+    )
+    assert outgoing == {
+        "rate_limits": extracted,
+        "host": "luke",
+        "version": "2.1.346",
+        "model": {"id": "claude-opus-5-6", "display_name": "Opus"},
+    }
+
+    # Dedup, retry cooldown, and session pruning.
+    session_state = {"last_sent_at": 1000.0, "last_rate_limits": extracted, "last_attempt_at": 1000.0, "last_attempt_rate_limits": extracted}
+    assert not mod.should_send(session_state, extracted, now=1030.0, min_interval=60.0, retry_cooldown=15.0)
+    assert mod.should_send(session_state, extracted, now=1061.0, min_interval=60.0, retry_cooldown=15.0)
+    changed = {"five_hour": {"used_percentage": 1.0, "resets_at": 1798140000}}
+    assert mod.should_send(session_state, changed, now=1001.0, min_interval=60.0, retry_cooldown=15.0)
+
+    pruned = mod.prune_sessions(
+        {"fresh": {"last_attempt_at": 100000.0}, "old": {"last_attempt_at": 1000.0}},
+        now=100000.0,
+    )
+    assert list(pruned.keys()) == ["fresh"]
+
+    # End-to-end POST + wrapped command pass-through + two alternating sessions sharing one state file.
+    received: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            received.append({"path": self.path, "body": json.loads(self.rfile.read(length))})
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"recorded":true}')
+
+        def log_message(self, format, *args):  # noqa: A002, ARG002
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        state_file = tmp_path / "state.json"
+        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        cmd = [
+            sys.executable,
+            str(script_path),
+            "--sync",
+            "--url",
+            base_url,
+            "--host",
+            "test-host",
+            "--state-file",
+            str(state_file),
+            "--",
+            sys.executable,
+            "-c",
+            "import json, sys; d = json.load(sys.stdin); print('wrapped:' + d['model']['display_name'])",
+        ]
+        sess_a = json.dumps(
+            {
+                "session_id": "sess-a",
+                "version": "2.1.346",
+                "model": {"display_name": "Claude Opus"},
+                "rate_limits": {"five_hour": {"used_percentage": 60.0, "resets_at": 1798140000}},
+            }
+        ).encode()
+        sess_b = json.dumps(
+            {
+                "session_id": "sess-b",
+                "version": "2.1.346",
+                "model": {"display_name": "Claude Sonnet"},
+                "rate_limits": {"five_hour": {"used_percentage": 20.0, "resets_at": 1798140000}},
+            }
+        ).encode()
+
+        # Alternating A, B, A, B within one interval sends once per session (2 total, not 4).
+        r_a1 = subprocess.run(cmd, input=sess_a, capture_output=True, check=True)
+        r_b1 = subprocess.run(cmd, input=sess_b, capture_output=True, check=True)
+        r_a2 = subprocess.run(cmd, input=sess_a, capture_output=True, check=True)
+        r_b2 = subprocess.run(cmd, input=sess_b, capture_output=True, check=True)
+
+        assert r_a1.stdout.decode().strip() == "wrapped:Claude Opus"
+        assert r_b1.stdout.decode().strip() == "wrapped:Claude Sonnet"
+        assert r_a2.stdout.decode().strip() == "wrapped:Claude Opus"
+        assert r_b2.stdout.decode().strip() == "wrapped:Claude Sonnet"
+        assert len(received) == 2
+        assert received[0]["path"] == "/claude-code/statusline"
+        assert received[0]["body"]["host"] == "test-host"
+        assert received[0]["body"]["rate_limits"]["five_hour"]["used_percentage"] == 60.0
+        assert received[1]["body"]["rate_limits"]["five_hour"]["used_percentage"] == 20.0
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_anthropic_models_from_models_dev():

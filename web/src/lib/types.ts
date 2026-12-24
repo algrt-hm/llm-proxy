@@ -156,6 +156,22 @@ export interface ClaudeCodeWindow {
   resets_at: string | null;
 }
 
+export interface ClaudeCodeStatuslineWindow {
+  utilization: number | null;
+  resets_at: string | null;
+  seen_at?: string;
+  host?: string | null;
+}
+
+/** Pushed by Claude Code's `statusLine` hook (settings key `claude_code.statusline`). */
+export interface ClaudeCodeStatusline {
+  seen_at: string;
+  host?: string | null;
+  claude_code_version?: string | null;
+  model?: string | null;
+  windows: Record<string, ClaudeCodeStatuslineWindow>;
+}
+
 /** Written by the proxy after each Claude Code run (settings key `claude_code.status`). */
 export interface ClaudeCodeStatus {
   updated_at?: string;
@@ -184,6 +200,7 @@ export interface ClaudeCodeStatus {
 export interface ClaudeCodeInfo {
   token: { saved: boolean; masked: string | null; saved_at: string | null };
   status: ClaudeCodeStatus | null;
+  statusline: ClaudeCodeStatusline | null;
 }
 
 export interface RestCacheSetting {

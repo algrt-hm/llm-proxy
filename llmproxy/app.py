@@ -173,6 +173,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="llm-proxy", lifespan=lifespan)
 app.include_router(brave_router)
 app.include_router(rest_router)
+app.include_router(claude_code.router)
 
 
 @app.get("/health")

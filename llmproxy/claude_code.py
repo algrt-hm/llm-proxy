@@ -21,12 +21,14 @@ import contextlib
 import dataclasses
 import json
 import logging
+import math
 import os
+import re
 import time
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -44,7 +46,7 @@ from claude_agent_sdk import (
     ThinkingBlock,
     query,
 )
-from fastapi import status
+from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .constants import PACKAGE_NAME
@@ -63,9 +65,21 @@ except ImportError:  # pragma: no cover - a wheel without the bundled CLI
 LOGGER = logging.getLogger(PACKAGE_NAME)
 
 PROVIDER = "anthropic"
-# Settings keys: the dashboard writes the token, the proxy writes the status.
+# Settings keys: the dashboard writes the token, the proxy writes its status,
+# and Claude Code's statusLine hook pushes live subscription usage.
 TOKEN_KEY = "claude_code.oauth_token"
 STATUS_KEY = "claude_code.status"
+STATUSLINE_KEY = "claude_code.statusline"
+_WINDOW_KEY_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_MAX_STATUSLINE_WINDOWS = 16
+_MAX_STATUSLINE_BODY_BYTES = 64 * 1024
+_MAX_META_LEN = 128
+_STATUSLINE_META_KEYS = ("host", "claude_code_version", "model")
+# Keep rolled-over windows for 8 days (longer than the weekly window) so the
+# dashboard's "reset" pill still shows briefly before dead windows drop off.
+_STATUSLINE_WINDOW_MAX_AGE = timedelta(days=8)
+
+router = APIRouter()
 # How long a token read from the database is reused before reading it again.
 TOKEN_CACHE_TTL_S = 15.0
 # Outside any git repository: the CLI tells the model whether its working
@@ -673,10 +687,237 @@ def build_completion(
 # --- Status (shared with the dashboard) ------------------------------------------
 
 _status: dict[str, Any] = {}
+_statusline: dict[str, Any] = {}
+_statusline_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
+
+
+def _get_statusline_lock() -> asyncio.Lock:
+    global _statusline_lock
+    loop = asyncio.get_running_loop()
+    if _statusline_lock is None or _statusline_lock[0] is not loop:
+        _statusline_lock = (loop, asyncio.Lock())
+    return _statusline_lock[1]
 
 
 def _iso(unix_ts: int | float | None) -> str | None:
     return datetime.fromtimestamp(unix_ts, tz=UTC).isoformat() if unix_ts else None
+
+
+def _clean_used_percentage(value: Any) -> float | None:
+    """Convert statusline ``used_percentage`` (0..100) to a 0.0..1.0 utilization fraction.
+
+    Guards against Claude Code bug #52326, where ``resets_at`` (Unix epoch) can
+    leak into ``used_percentage``: values over 101 are dropped, while (100, 101]
+    is clamped to 1.0 as a rounding artifact.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    # Range check before isfinite so huge ints (e.g. 10**400) don't raise OverflowError.
+    if value < 0 or value > 101 or not math.isfinite(value):
+        return None
+    return round(min(float(value), 100.0) / 100.0, 4)
+
+
+def _clean_utilization(value: Any) -> float | None:
+    """Validate a direct 0.0..1.0 utilization fraction."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0 or value > 1.01 or not math.isfinite(value):
+        return None
+    return round(min(float(value), 1.0), 4)
+
+
+def _clean_resets_at(value: Any) -> str | None:
+    """Normalise a Unix epoch (seconds) or ISO-8601 timestamp to UTC ISO-8601."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            if value <= 0 or not math.isfinite(value):
+                return None
+            return datetime.fromtimestamp(float(value), tz=UTC).isoformat()
+        except OverflowError, OSError, ValueError:
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or len(text) > 64:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat()
+    return None
+
+
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _is_expired(window: dict[str, Any], now: datetime) -> bool:
+    """True once a window is more than 8 days past its reset time (or last-seen time)."""
+    ref = _parse_iso_utc(window.get("resets_at") or window.get("seen_at"))
+    if ref is None:
+        return True
+    return now - ref > _STATUSLINE_WINDOW_MAX_AGE
+
+
+def _is_stale(incoming: dict[str, Any], existing: dict[str, Any] | None) -> bool:
+    """True when ``incoming`` describes an earlier state of the window than ``existing``."""
+    if not existing:
+        return False
+    new_reset = _parse_iso_utc(incoming.get("resets_at"))
+    old_reset = _parse_iso_utc(existing.get("resets_at"))
+    if new_reset is None or old_reset is None:
+        return False
+    if new_reset != old_reset:
+        return new_reset < old_reset
+    old_util = existing.get("utilization")
+    if old_util is None:
+        return False
+    return incoming["utilization"] < old_util
+
+
+def _prune_statusline_windows(raw_windows: Any, now: datetime) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw_windows, dict):
+        return {}
+    return {name: w for name, w in raw_windows.items() if isinstance(w, dict) and not _is_expired(w, now)}
+
+
+async def _read_capped(request: Request, limit: int) -> bytes | None:
+    """The request body, or None when it is larger than ``limit`` bytes."""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared.strip()) > limit:
+                return None
+        except ValueError:
+            pass
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+def _clean_short_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    return text[:_MAX_META_LEN] if text else None
+
+
+def parse_statusline_payload(payload: dict[str, Any], *, now: str | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Extract sanitized rate-limit windows and optional metadata from a statusline JSON payload."""
+    seen_at = now or datetime.now(UTC).isoformat()
+    meta: dict[str, str] = {}
+    if host := _clean_short_str(payload.get("host")):
+        meta["host"] = host
+    if version := _clean_short_str(payload.get("version") or payload.get("claude_code_version")):
+        meta["claude_code_version"] = version
+    raw_model = payload.get("model")
+    if isinstance(raw_model, dict):
+        model_label = _clean_short_str(raw_model.get("id") or raw_model.get("display_name"))
+    else:
+        model_label = _clean_short_str(raw_model)
+    if model_label:
+        meta["model"] = model_label
+
+    rate_limits = payload.get("rate_limits")
+    if not isinstance(rate_limits, dict):
+        return {}, meta
+
+    windows: dict[str, dict[str, Any]] = {}
+    for name, raw_window in rate_limits.items():
+        if len(windows) >= _MAX_STATUSLINE_WINDOWS:
+            break
+        if not isinstance(name, str) or not _WINDOW_KEY_RE.match(name) or not isinstance(raw_window, dict):
+            continue
+        if "used_percentage" in raw_window and raw_window["used_percentage"] is not None:
+            utilization = _clean_used_percentage(raw_window["used_percentage"])
+        elif "utilization" in raw_window and raw_window["utilization"] is not None:
+            utilization = _clean_utilization(raw_window["utilization"])
+        else:
+            utilization = None
+        if utilization is None:
+            continue
+        resets_at = _clean_resets_at(raw_window.get("resets_at") if "resets_at" in raw_window else raw_window.get("resetsAt"))
+        entry: dict[str, Any] = {
+            "utilization": utilization,
+            "resets_at": resets_at,
+            "seen_at": seen_at,
+        }
+        if "host" in meta:
+            entry["host"] = meta["host"]
+        windows[name] = entry
+    return windows, meta
+
+
+async def record_statusline(payload: dict[str, Any], *, now: str | None = None) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Merge valid statusline ``rate_limits`` windows into memory and the ``settings`` table.
+
+    Payloads without usable ``rate_limits`` (e.g. a freshly opened Claude Code
+    session before its first API response) or whose windows are all older than
+    the stored ones are ignored without overwriting the saved snapshot.
+    """
+    now_dt = _parse_iso_utc(now) if now is not None else datetime.now(UTC)
+    if now_dt is None:
+        now_dt = datetime.now(UTC)
+    seen_at = now or now_dt.isoformat()
+    windows, meta = parse_statusline_payload(payload, now=seen_at)
+    if not windows:
+        return False, "no_rate_limits", dict(_statusline) or None
+
+    async with _get_statusline_lock():
+        merged_windows = _prune_statusline_windows(_statusline.get("windows"), now_dt)
+        fresh = {name: w for name, w in windows.items() if not _is_expired(w, now_dt) and not _is_stale(w, merged_windows.get(name))}
+        if not fresh:
+            return False, "stale", dict(_statusline) or None
+        merged_windows.update(fresh)
+        if len(merged_windows) > _MAX_STATUSLINE_WINDOWS:
+            newest = sorted(
+                merged_windows.items(),
+                key=lambda item: str((item[1] or {}).get("seen_at") or ""),
+                reverse=True,
+            )[:_MAX_STATUSLINE_WINDOWS]
+            merged_windows = dict(newest)
+        previous_meta = {k: _statusline[k] for k in _STATUSLINE_META_KEYS if k in _statusline}
+        updated: dict[str, Any] = {**previous_meta, **meta, "seen_at": seen_at, "windows": merged_windows}
+        await asyncio.shield(set_setting(STATUSLINE_KEY, json.dumps(updated)))
+        _statusline.clear()
+        _statusline.update(updated)
+        return True, None, dict(_statusline)
+
+
+@router.post("/claude-code/statusline")
+async def ingest_statusline(request: Request) -> JSONResponse:
+    """Ingest Claude Code's ``statusLine`` stdin JSON to keep subscription usage fresh."""
+    raw = await _read_capped(request, _MAX_STATUSLINE_BODY_BYTES)
+    if raw is None:
+        return JSONResponse(status_code=status.HTTP_413_CONTENT_TOO_LARGE, content={"error": "Statusline payload too large"})
+    try:
+        payload = json.loads(raw)
+    except ValueError, RecursionError:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": "Expected a JSON object"})
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": "Expected a JSON object"})
+    try:
+        recorded, reason, snapshot = await record_statusline(payload)
+    except Exception as exception:  # noqa: BLE001
+        LOGGER.warning("Saving the Claude Code statusline failed: %s", exception)
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"error": "Failed to persist statusline reading"})
+    if not recorded:
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"recorded": False, "reason": reason})
+    return JSONResponse(status_code=status.HTTP_200_OK, content={"recorded": True, "statusline": snapshot})
 
 
 def _rate_limit_json(info: RateLimitInfo, seen_at: str) -> dict[str, Any]:
@@ -726,16 +967,26 @@ async def _remember(*, request_id: str, model: str, outcome: Outcome, http_statu
 
 
 async def startup() -> None:
-    """Create the CLI's config directory and reload the last saved status."""
+    """Create the CLI's config directory and reload the last saved status and statusline."""
     (config_dir() / "cwd").mkdir(parents=True, exist_ok=True)
-    try:
-        saved = await get_setting(STATUS_KEY)
-        if saved is not None:
-            loaded = json.loads(saved.value)
-            if isinstance(loaded, dict):
-                _status.update(loaded)
-    except Exception as exception:  # noqa: BLE001
-        LOGGER.warning("Loading the Claude Code status failed: %s", exception)
+    for key, target, label in (
+        (STATUS_KEY, _status, "status"),
+        (STATUSLINE_KEY, _statusline, "statusline"),
+    ):
+        try:
+            saved = await get_setting(key)
+            if saved is not None:
+                loaded = json.loads(saved.value)
+                if isinstance(loaded, dict):
+                    target.update(loaded)
+        except Exception as exception:  # noqa: BLE001
+            LOGGER.warning("Loading the Claude Code %s failed: %s", label, exception)
+    if _statusline:
+        pruned = _prune_statusline_windows(_statusline.get("windows"), datetime.now(UTC))
+        if pruned:
+            _statusline["windows"] = pruned
+        else:
+            _statusline.clear()
     token = await get_token()
     LOGGER.info(
         "anthropic via Claude Code: CLI %s (%s), config dir %s, max concurrency %d, token: %s",
@@ -767,6 +1018,7 @@ async def status_report() -> dict[str, Any]:
         "last_request": _status.get("last_request"),
         "last_success_at": _status.get("last_success_at"),
         "rate_limit": _status.get("rate_limit"),
+        "statusline": _statusline or None,
     }
 
 

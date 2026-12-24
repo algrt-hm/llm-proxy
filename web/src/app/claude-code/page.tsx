@@ -2,20 +2,20 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { deleteClaudeCodeToken, fetchClaudeCode, saveClaudeCodeToken } from "@/lib/api";
-import type { ClaudeCodeInfo, ClaudeCodeStatus } from "@/lib/types";
+import {
+  WINDOW_LABELS,
+  formatWindowPill,
+  isProxyLimitRejected,
+  mergeUsageWindows,
+  timestampMs,
+  windowTone,
+  type MergedWindow,
+} from "@/lib/claude-code";
+import type { ClaudeCodeInfo, ClaudeCodeStatus, ClaudeCodeStatusline } from "@/lib/types";
 import { formatAge, formatDate } from "@/lib/utils";
 import StatusBadge from "@/components/StatusBadge";
 
 const REFRESH_MS = 30_000;
-
-const WINDOW_LABELS: Record<string, string> = {
-  five_hour: "5-hour window",
-  seven_day: "7-day window",
-  seven_day_opus: "7-day window (Opus)",
-  seven_day_sonnet: "7-day window (Sonnet)",
-  seven_day_overage_included: "7-day window (incl. extra usage)",
-  overage: "Extra usage",
-};
 
 function Pill({ tone, children }: { tone: "green" | "amber" | "red" | "zinc"; children: React.ReactNode }) {
   const colors = {
@@ -36,11 +36,11 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
-function windowTone(status: string | null, utilization: number | null): "green" | "amber" | "red" | "zinc" {
-  if (status === "rejected") return "red";
-  if (status === "allowed_warning" || (utilization ?? 0) >= 0.8) return "amber";
-  if (status === "allowed") return "green";
-  return "zinc";
+function sourceLabel(w: MergedWindow): string {
+  if (w.source === "statusline") {
+    return w.host ? `statusline · ${w.host}` : "statusline";
+  }
+  return "proxy";
 }
 
 function AuthSource({ source }: { source: string | null | undefined }) {
@@ -53,14 +53,102 @@ function AuthSource({ source }: { source: string | null | undefined }) {
   );
 }
 
+function SubscriptionUsage({
+  status,
+  statusline,
+}: {
+  status: ClaudeCodeStatus | null;
+  statusline: ClaudeCodeStatusline | null;
+}) {
+  const now = Date.now();
+  const windows = mergeUsageWindows(status, statusline);
+  const limit = status?.rate_limit;
+  const overallRejected = isProxyLimitRejected(status, now);
+
+  return (
+    <div>
+      {overallRejected && limit && (
+        <div className="mb-2 text-sm">
+          <Pill tone="red">rejected</Pill>
+          <span className="ml-2 text-xs text-zinc-400">
+            proxy, {formatAge(limit.seen_at, now)} ({formatDate(limit.seen_at)})
+          </span>
+        </div>
+      )}
+
+      {windows.length > 0 ? (
+        <table className="w-full text-sm">
+          <tbody>
+            {windows.map((w) => {
+              // The window has started again since this reading, so its figure is out of date.
+              const reset = w.resets_at !== null && timestampMs(w.resets_at) <= now;
+              return (
+                <tr key={w.name} className="border-b border-zinc-100 last:border-0">
+                  <td className="pr-4 py-1.5 text-zinc-700 font-medium">{WINDOW_LABELS[w.name] ?? w.name}</td>
+                  <td className="pr-4 py-1.5 whitespace-nowrap">
+                    {reset ? (
+                      <Pill tone="zinc">reset</Pill>
+                    ) : (
+                      <Pill tone={windowTone(w.status, w.utilization)}>
+                        {formatWindowPill(w.status, w.utilization)}
+                      </Pill>
+                    )}
+                  </td>
+                  <td className="pr-4 py-1.5 text-zinc-500 whitespace-nowrap">
+                    {w.resets_at === null
+                      ? "—"
+                      : reset
+                        ? `reset ${formatDate(w.resets_at)}`
+                        : `resets ${formatDate(w.resets_at)}`}
+                  </td>
+                  <td className="py-1.5 text-xs text-zinc-400 text-right whitespace-nowrap" title={formatDate(w.seen_at)}>
+                    {sourceLabel(w)}, {formatAge(w.seen_at, now)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      ) : limit && !overallRejected ? (
+        <div className="py-1 text-sm">
+          <Pill tone={windowTone(limit.status, limit.utilization)}>{limit.status}</Pill>
+          <span className="ml-2 text-xs text-zinc-400">
+            proxy, {formatAge(limit.seen_at, now)} ({formatDate(limit.seen_at)})
+          </span>
+        </div>
+      ) : !overallRejected ? (
+        <p className="text-sm text-zinc-400">No subscription usage readings yet.</p>
+      ) : null}
+
+      <div className="mt-3 pt-2 border-t border-zinc-100 text-xs text-zinc-400 space-y-1">
+        {statusline ? (
+          <div>
+            Statusline hook: last reported {formatAge(statusline.seen_at, now)} ({formatDate(statusline.seen_at)})
+            {statusline.host && <> from <span className="font-mono text-zinc-500">{statusline.host}</span></>}
+            {statusline.claude_code_version && <> · CLI {statusline.claude_code_version}</>}
+          </div>
+        ) : (
+          <div>
+            No Claude Code statusline reports yet. Wire{" "}
+            <code className="font-mono bg-zinc-100 text-zinc-600 px-1 rounded">scripts/claude_statusline.py</code> into{" "}
+            <code className="font-mono bg-zinc-100 text-zinc-600 px-1 rounded">~/.claude/settings.json</code> to push
+            live 5-hour and 7-day usage from interactive sessions.
+          </div>
+        )}
+        <div>
+          Each window combines the freshest reading from the Claude Code statusline hook and the proxy&apos;s own{" "}
+          <span className="font-mono">anthropic/</span> calls.
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ProxyStatus({ status }: { status: ClaudeCodeStatus | null }) {
   if (!status?.last_request) {
     return <p className="text-sm text-zinc-400">No anthropic/ requests since the proxy started reporting.</p>;
   }
   const last = status.last_request;
-  const limit = status.rate_limit;
-  const windows = Object.entries(limit?.windows ?? {});
-  const now = Date.now();
   return (
     <div>
       <Row label="Last request">
@@ -73,47 +161,6 @@ function ProxyStatus({ status }: { status: ClaudeCodeStatus | null }) {
         <AuthSource source={status.api_key_source} />
       </Row>
       <Row label="Claude Code CLI">{status.claude_code_version ?? "—"}</Row>
-      {limit && (
-        <Row label="Usage limits">
-          {windows.length === 0 ? (
-            <span>
-              <Pill tone={windowTone(limit.status, limit.utilization)}>{limit.status}</Pill>{" "}
-              {limit.type && <span className="text-zinc-500">{WINDOW_LABELS[limit.type] ?? limit.type}</span>}
-            </span>
-          ) : (
-            <table className="text-sm">
-              <tbody>
-                {windows.map(([name, w]) => {
-                  // The window has started again since this reading, so its figure is out of date.
-                  const reset = w.resets_at !== null && new Date(w.resets_at).getTime() <= now;
-                  return (
-                    <tr key={name}>
-                      <td className="pr-4 py-0.5 text-zinc-600">{WINDOW_LABELS[name] ?? name}</td>
-                      <td className="pr-4 py-0.5">
-                        {reset ? (
-                          <Pill tone="zinc">reset</Pill>
-                        ) : (
-                          <Pill tone={windowTone(w.status, w.utilization)}>
-                            {w.utilization === null ? w.status ?? "—" : `${Math.round(w.utilization * 100)}% used`}
-                          </Pill>
-                        )}
-                      </td>
-                      <td className="py-0.5 text-zinc-500">
-                        {reset ? `reset ${formatDate(w.resets_at)}` : `resets ${formatDate(w.resets_at)}`}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-          <div className="mt-1 text-xs text-zinc-400">
-            From the last request, {formatAge(limit.seen_at, now)} ({formatDate(limit.seen_at)}). Your other Claude use
-            (claude.ai, Claude Code) counts against the same limits but only shows here after the next anthropic/
-            request.
-          </div>
-        </Row>
-      )}
     </div>
   );
 }
@@ -185,17 +232,50 @@ export default function ClaudeCodePage() {
 
   return (
     <div className="max-w-3xl">
-      <h1 className="text-xl font-semibold mb-1">Claude Code</h1>
-      <p className="text-sm text-zinc-500 mb-6">
-        <span className="font-mono">anthropic/&lt;model&gt;</span> requests run through Claude Code (the Agent SDK) on
-        your Claude subscription, authenticated with the token saved here.
-      </p>
+      <div className="flex items-start justify-between gap-4 mb-6">
+        <div>
+          <h1 className="text-xl font-semibold mb-1">Claude Code</h1>
+          <p className="text-sm text-zinc-500">
+            <span className="font-mono">anthropic/&lt;model&gt;</span> requests run through Claude Code (the Agent SDK)
+            on your Claude subscription, authenticated with the token saved below.
+          </p>
+        </div>
+        <div className="flex items-center gap-3 shrink-0 pt-1">
+          {checkedAt && <span className="text-xs text-zinc-400">Checked {formatDate(checkedAt)}</span>}
+          <button
+            type="button"
+            onClick={() => load()}
+            disabled={refreshing}
+            className="px-3 py-1 text-xs border rounded hover:bg-zinc-100 disabled:opacity-40"
+          >
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+      </div>
 
       {loadError && (
         <div className="mb-4 border border-red-200 bg-red-50 text-red-800 rounded-lg p-3 text-sm">{loadError}</div>
       )}
 
       <section className="border rounded-lg p-4 mb-6">
+        <h2 className="text-sm font-medium text-zinc-500 mb-3">Subscription usage</h2>
+        {data === null ? (
+          <p className="text-sm text-zinc-400">Loading…</p>
+        ) : (
+          <SubscriptionUsage status={data.status} statusline={data.statusline} />
+        )}
+      </section>
+
+      <section className="border rounded-lg p-4 mb-6">
+        <h2 className="text-sm font-medium text-zinc-500 mb-1">Proxy status</h2>
+        <p className="text-xs text-zinc-400 mb-3">
+          Updated after each <span className="font-mono">anthropic/</span> request that runs Claude Code (cache hits
+          don&apos;t).
+        </p>
+        {data === null ? <p className="text-sm text-zinc-400">Loading…</p> : <ProxyStatus status={data.status} />}
+      </section>
+
+      <section className="border rounded-lg p-4">
         <h2 className="text-sm font-medium text-zinc-500 mb-3">Authentication</h2>
         <Row label="Subscription token">
           {data === null ? (
@@ -263,29 +343,6 @@ export default function ClaudeCodePage() {
             proxy never uses one for anthropic/ requests.
           </p>
         </div>
-      </section>
-
-      <section className="border rounded-lg p-4">
-        <div className="flex items-center justify-between mb-1">
-          <h2 className="text-sm font-medium text-zinc-500">Proxy status</h2>
-          <div className="flex items-center gap-3">
-            {checkedAt && <span className="text-xs text-zinc-400">Checked {formatDate(checkedAt)}</span>}
-            <button
-              type="button"
-              onClick={() => load()}
-              disabled={refreshing}
-              className="px-3 py-1 text-xs border rounded hover:bg-zinc-100 disabled:opacity-40"
-            >
-              {refreshing ? "Refreshing…" : "Refresh"}
-            </button>
-          </div>
-        </div>
-        <p className="text-xs text-zinc-400 mb-3">
-          Refresh re-reads what the proxy saved. The proxy updates it after each anthropic/ request that runs Claude
-          Code (cache hits don&apos;t), because usage only comes back with a request: the subscription token can&apos;t
-          read the usage endpoint.
-        </p>
-        {data === null ? <p className="text-sm text-zinc-400">Loading…</p> : <ProxyStatus status={data.status} />}
       </section>
     </div>
   );

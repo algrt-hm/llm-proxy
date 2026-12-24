@@ -2,9 +2,11 @@ import { NextResponse } from "next/server";
 import pool from "@/lib/db";
 
 // Settings shared with the proxy (llmproxy/claude_code.py): the dashboard
-// writes the token, the proxy writes its status after every Claude Code run.
+// writes the token, the proxy writes its status after every Claude Code run,
+// and Claude Code's statusLine hook pushes live subscription usage.
 const TOKEN_KEY = "claude_code.oauth_token";
 const STATUS_KEY = "claude_code.status";
+const STATUSLINE_KEY = "claude_code.statusline";
 const MAX_TOKEN_LENGTH = 1000;
 
 export const dynamic = "force-dynamic";
@@ -28,25 +30,30 @@ function badRequest(message: string): NextResponse {
   return NextResponse.json({ error: message }, { status: 400 });
 }
 
+function parseJson(raw: unknown): unknown {
+  if (typeof raw !== "string") return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
 async function info(): Promise<NextResponse> {
   const { rows } = await pool.query(
     "SELECT key, value, updated_at FROM settings WHERE key = ANY($1)",
-    [[TOKEN_KEY, STATUS_KEY]]
+    [[TOKEN_KEY, STATUS_KEY, STATUSLINE_KEY]]
   );
   const token = rows.find((r) => r.key === TOKEN_KEY);
-  const statusRow = rows.find((r) => r.key === STATUS_KEY);
-  let status = null;
-  try {
-    status = statusRow ? JSON.parse(statusRow.value) : null;
-  } catch {
-    status = null;
-  }
+  const status = parseJson(rows.find((r) => r.key === STATUS_KEY)?.value);
+  const statusline = parseJson(rows.find((r) => r.key === STATUSLINE_KEY)?.value);
   const value = typeof token?.value === "string" ? token.value.trim() : "";
   return NextResponse.json({
     token: value
       ? { saved: true, masked: mask(value), saved_at: token.updated_at }
       : { saved: false, masked: null, saved_at: null },
     status,
+    statusline,
   });
 }
 
