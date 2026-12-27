@@ -37,6 +37,8 @@ export interface ProviderModelStat {
   model: string | null;
   /** Response model (falling back via modal reported model / requested model for LLM traces without one; Brave endpoint when grouped by model_out; null for REST upstreams) */
   model_out: string | null;
+  /** As requested: the effort sent, "off" when reasoning was switched off without one, "default" when neither was sent; null for embeddings and the pass-throughs, or when not split by effort */
+  effort: string | null;
   traces: number;
   avg_ms: number;
   ok: number;
@@ -81,6 +83,7 @@ export interface ProviderStat {
 export interface StatsResponse {
   group_by: ModelGroupBy;
   ok_only: boolean;
+  by_effort: boolean;
   by_provider_model: ProviderModelStat[];
   by_provider: ProviderStat[];
   totals: StatsTotals;

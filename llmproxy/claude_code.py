@@ -659,9 +659,11 @@ def answer_text(outcome: Outcome) -> str:
     return result.result
 
 
-def run_metadata(outcome: Outcome) -> dict[str, Any]:
+def run_metadata(outcome: Outcome, effort: str | None = None) -> dict[str, Any]:
     result = outcome.result
     meta: dict[str, Any] = {
+        # As passed to the CLI (minimal and none become low); absent = its default.
+        "effort": effort,
         "api_key_source": outcome.init.get("apiKeySource"),
         "claude_code_version": outcome.init.get("claude_code_version"),
     }
@@ -679,7 +681,14 @@ def run_metadata(outcome: Outcome) -> dict[str, Any]:
 
 
 def build_completion(
-    *, request_id: str, model: str, outcome: Outcome, created: int, text: str | None = None, stop_reason: str | None = None
+    *,
+    request_id: str,
+    model: str,
+    outcome: Outcome,
+    created: int,
+    effort: str | None = None,
+    text: str | None = None,
+    stop_reason: str | None = None,
 ) -> dict[str, Any]:
     return build_openai_response(
         request_id=request_id,
@@ -689,7 +698,7 @@ def build_completion(
         created=created,
         finish_reason=finish_reason(outcome, stop_reason),
         reasoning_content=outcome.reasoning() or None,
-        extra={"claude_code": run_metadata(outcome)},
+        extra={"claude_code": run_metadata(outcome, effort)},
     )
 
 
@@ -1234,7 +1243,7 @@ async def handle_chat(
             await _wait_before_retry(attempt, failure, upstream_model)
         if failure is not None:
             return await fail(failure, outcome)
-        response_payload = build_completion(request_id=request_id, model=upstream_model, outcome=outcome, created=created)
+        response_payload = build_completion(request_id=request_id, model=upstream_model, outcome=outcome, created=created, effort=options.effort)
         await trace(status_code=status.HTTP_200_OK, response=response_payload)
         await _remember(request_id=request_id, model=upstream_model, outcome=outcome, http_status=status.HTTP_200_OK, error=None)
         return JSONResponse(content=response_payload, status_code=status.HTTP_200_OK, headers={"x-request-id": request_id})
@@ -1288,7 +1297,13 @@ async def handle_chat(
                 if text:
                     yield state.chunk({"content": text})
             response_payload = build_completion(
-                request_id=request_id, model=upstream_model, outcome=outcome, created=created, text=text, stop_reason=state.stop_reason
+                request_id=request_id,
+                model=upstream_model,
+                outcome=outcome,
+                created=created,
+                effort=options.effort,
+                text=text,
+                stop_reason=state.stop_reason,
             )
             await trace(status_code=status.HTTP_200_OK, response=response_payload)
             await _remember(request_id=request_id, model=upstream_model, outcome=outcome, http_status=status.HTTP_200_OK, error=None)

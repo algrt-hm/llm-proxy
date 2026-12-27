@@ -22,11 +22,18 @@ const COST_NOTES: Record<NonNullable<ProviderModelStat["cost_source"]>, string> 
 interface StatsTableProps {
   stats: ProviderModelStat[];
   showModelIn?: boolean;
+  /** On when the rows are split by requested effort. */
+  showEffort?: boolean;
   /** Off when the rows hold successful calls only: every row would read 100%. */
   showSuccess?: boolean;
 }
 
-export default function StatsTable({ stats, showModelIn = false, showSuccess = true }: StatsTableProps) {
+export default function StatsTable({
+  stats,
+  showModelIn = false,
+  showEffort = false,
+  showSuccess = true,
+}: StatsTableProps) {
   if (stats.length === 0) {
     return (
       <p className="text-zinc-400 text-sm py-8 text-center">No data</p>
@@ -41,6 +48,14 @@ export default function StatsTable({ stats, showModelIn = false, showSuccess = t
             <th className="py-2 pr-3 font-medium">Provider</th>
             <th className="py-2 pr-3 font-medium">Model (out)</th>
             {showModelIn && <th className="py-2 pr-3 font-medium">Model (in)</th>}
+            {showEffort && (
+              <th
+                className="py-2 pr-3 font-medium"
+                title="Reasoning effort as requested; providers don't report the effort used. off: reasoning switched off without an effort. default: neither was sent, so the provider's default applied"
+              >
+                Effort (in)
+              </th>
+            )}
             <th className="py-2 pr-3 font-medium text-right">Traces</th>
             <th className="py-2 pr-3 font-medium text-right">Avg Latency</th>
             {showSuccess && <th className="py-2 pr-3 font-medium text-right">Success</th>}
@@ -75,7 +90,7 @@ export default function StatsTable({ stats, showModelIn = false, showSuccess = t
             const passThrough = !(s.provider in PROVIDER_COLORS);
             return (
               <tr
-                key={`${s.provider}-${s.model ?? ""}-${s.model_out ?? ""}`}
+                key={`${s.provider}-${s.model ?? ""}-${s.model_out ?? ""}-${s.effort ?? ""}`}
                 className="border-b border-zinc-100"
               >
                 <td className="py-2 pr-3">
@@ -87,6 +102,15 @@ export default function StatsTable({ stats, showModelIn = false, showSuccess = t
                 {showModelIn && (
                   <td className="py-2 pr-3 font-mono text-xs">
                     {s.model ?? NONE}
+                  </td>
+                )}
+                {showEffort && (
+                  <td className="py-2 pr-3 font-mono text-xs">
+                    {s.effort === "default" ? (
+                      <span className="text-zinc-400">default</span>
+                    ) : (
+                      s.effort ?? NONE
+                    )}
                   </td>
                 )}
                 <td className="py-2 pr-3 text-right">{s.traces}</td>

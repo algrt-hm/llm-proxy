@@ -547,6 +547,22 @@ async def test_chat_completion(env, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("requested", "sent"), [("minimal", "low"), ("high", "high"), (None, None)])
+async def test_effort_sent_is_recorded(env, monkeypatch, stream, requested, sent):
+    fake = _install(monkeypatch, _success_run())
+    extra = {} if requested is None else {"reasoning_effort": requested}
+    response = await _chat(stream=stream, **extra)
+    if stream:
+        await _sse(response)
+
+    assert fake.calls[0][1].effort == sent
+    trace = env.traces[-1]
+    assert trace["request_payload"].get("reasoning_effort") == requested
+    assert trace["response_payload"]["claude_code"].get("effort") == sent
+
+
+@pytest.mark.asyncio
 async def test_structured_output_is_the_content(env, monkeypatch):
     _install(
         monkeypatch,

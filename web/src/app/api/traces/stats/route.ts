@@ -12,6 +12,7 @@ export async function GET(request: NextRequest) {
   const groupBy: ModelGroupBy =
     searchParams.get("group_by") === "model_in" ? "model_in" : "model_out";
   const okOnly = searchParams.get("ok_only") === "1";
+  const byEffort = searchParams.get("by_effort") === "1";
 
   const conditions: string[] = [];
   const params: (string | string[])[] = [];
@@ -44,11 +45,35 @@ export async function GET(request: NextRequest) {
   const num = (path: string) =>
     `CASE WHEN jsonb_typeof(r #> '${path}') = 'number' THEN (r #>> '${path}')::numeric END`;
 
+  // Effort as requested: responses don't report one. Requests are large, so only
+  // those with one of these keys are parsed (inside message text the quotes are
+  // escaped, so it rarely matches), and none unless rows are split by effort.
+  // Embeddings have no effort.
+  const requestLateral = byEffort
+    ? `,
+    ${parseJsonbLateral(
+      "request_json",
+      "q",
+      `provider = ANY(${llmParam}) AND (
+        strpos(request_json, '"reasoning_effort"') > 0
+        OR strpos(request_json, '"reasoning"') > 0
+        OR strpos(request_json, '"thinking"') > 0)`
+    )}`
+    : "";
+  const effort = byEffort
+    ? `CASE WHEN provider = ANY(${llmParam}) AND model NOT ILIKE '%embed%' THEN COALESCE(
+        NULLIF(lower(trim(q ->> 'reasoning_effort')), ''),
+        NULLIF(lower(trim(q #>> '{reasoning,effort}')), ''),
+        CASE WHEN q #>> '{reasoning,enabled}' = 'false' OR q #>> '{thinking,type}' = 'disabled' THEN 'off' END,
+        'default') END`
+    : "NULL::text";
+
   const traces = `WITH raw AS MATERIALIZED (
     SELECT provider,
     CASE WHEN provider = ANY(${perModelParam}) THEN model END AS model,
     latency_ms, status_code,
     CASE WHEN provider = ANY(${llmParam}) THEN r ->> 'model' END AS resp_model,
+    ${effort} AS effort,
     -- LLM traces report usage in the response; the pass-throughs (Brave, REST
     -- upstreams) have tiktoken counts in tok_in / tok_out instead.
     COALESCE(${num("{usage,prompt_tokens}")}, tok_in) AS u_in,
@@ -62,7 +87,7 @@ export async function GET(request: NextRequest) {
     -- usage.cost.total_cost (request fee included).
     COALESCE(${num("{usage,cost}")}, ${num("{usage,cost,total_cost}")}) AS cost_reported
     FROM traces,
-    ${parseJsonbLateral("response_json")}
+    ${parseJsonbLateral("response_json")}${requestLateral}
     ${where}
   ),
   -- Map each requested LLM model to its most frequent reported model in this
@@ -78,6 +103,7 @@ export async function GET(request: NextRequest) {
     SELECT
       raw.provider,
       raw.model,
+      raw.effort,
       raw.latency_ms,
       raw.status_code,
       ${
@@ -120,23 +146,25 @@ export async function GET(request: NextRequest) {
            -- Most common requested model, used only as a fallback when models.dev
            -- prices an alias rather than the dated snapshot name.
            mode() WITHIN GROUP (ORDER BY model) AS model_in_fallback,
+           effort,
            ${aggMetrics}
          FROM t
          ${rowWhere}
-         GROUP BY provider, model_out`
+         GROUP BY provider, model_out, effort`
       : `SELECT 'row'::text AS kind, provider,
            -- The model the responses most often report; failures report none and
            -- are ignored here, but still count in the row's traces and success rate.
            mode() WITHIN GROUP (ORDER BY model_out) AS model_out,
            model,
            model AS model_in_fallback,
+           effort,
            ${aggMetrics}
          FROM t
          ${rowWhere}
-         GROUP BY provider, model`;
+         GROUP BY provider, model, effort`;
 
   // One parse over traces (raw is materialized) feeds three summaries:
-  // - 'row': By Provider / Model table (honors group_by and ok_only)
+  // - 'row': By Provider / Model table (honors group_by, ok_only and by_effort)
   // - 'provider': provider-level charts (always all traces in range)
   // - 'total': overall dashboard summary cards (always all traces in range)
   const query = `
@@ -148,6 +176,7 @@ export async function GET(request: NextRequest) {
         NULL::text AS model_out,
         NULL::text AS model,
         NULL::text AS model_in_fallback,
+        NULL::text AS effort,
         ${aggMetrics}
       FROM t
       GROUP BY provider
@@ -156,6 +185,7 @@ export async function GET(request: NextRequest) {
         NULL::text AS model_out,
         NULL::text AS model,
         NULL::text AS model_in_fallback,
+        NULL::text AS effort,
         ${aggMetrics}
       FROM t
     ) combined
@@ -164,7 +194,8 @@ export async function GET(request: NextRequest) {
       traces DESC,
       model_out NULLS LAST,
       model NULLS LAST,
-      provider NULLS LAST
+      provider NULLS LAST,
+      effort NULLS LAST
   `;
 
   const [result, price] = await Promise.all([pool.query(query, params), getPricer()]);
@@ -175,6 +206,7 @@ export async function GET(request: NextRequest) {
       provider: r.provider,
       model: r.model ?? null,
       model_out: r.model_out ?? null,
+      effort: r.effort ?? null,
       traces: Number(r.traces),
       avg_ms: r.avg_ms ? Number(r.avg_ms) : 0,
       ok: Number(r.ok),
@@ -248,6 +280,7 @@ export async function GET(request: NextRequest) {
   return NextResponse.json({
     group_by: groupBy,
     ok_only: okOnly,
+    by_effort: byEffort,
     by_provider_model,
     by_provider,
     totals,

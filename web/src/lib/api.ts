@@ -36,6 +36,7 @@ export async function fetchStats(
     until?: string;
     group_by?: ModelGroupBy;
     ok_only?: string;
+    by_effort?: string;
   },
   signal?: AbortSignal
 ): Promise<StatsResponse | null> {

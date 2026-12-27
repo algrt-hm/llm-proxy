@@ -31,6 +31,7 @@ export default function DashboardPage() {
   const [timeRange, setTimeRange] = useState<TimeRangeValue>("24h");
   const [statsGroupBy, setStatsGroupBy] = useState<ModelGroupBy>("model_out");
   const [statsOkOnly, setStatsOkOnly] = useState(true);
+  const [statsByEffort, setStatsByEffort] = useState(false);
   const [cacheGroupBy, setCacheGroupBy] = useState<ModelGroupBy>("model_out");
   const [hideZeroCacheHits, setHideZeroCacheHits] = useState(true);
   const [stats, setStats] = useState<StatsResponse | null>(null);
@@ -43,7 +44,12 @@ export default function DashboardPage() {
     const controller = new AbortController();
     const since = timeRangeToSince(timeRange);
     fetchStats(
-      { since, group_by: statsGroupBy, ok_only: statsOkOnly ? "1" : undefined },
+      {
+        since,
+        group_by: statsGroupBy,
+        ok_only: statsOkOnly ? "1" : undefined,
+        by_effort: statsByEffort ? "1" : undefined,
+      },
       controller.signal
     )
       .then(setStats)
@@ -51,7 +57,7 @@ export default function DashboardPage() {
         if (err.name !== "AbortError") console.error(err);
       });
     return () => controller.abort();
-  }, [timeRange, statsGroupBy, statsOkOnly]);
+  }, [timeRange, statsGroupBy, statsOkOnly, statsByEffort]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -220,6 +226,15 @@ export default function DashboardPage() {
               />
               Successful only
             </label>
+            <label className="flex items-center gap-1.5 text-xs text-zinc-600 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={statsByEffort}
+                onChange={(e) => setStatsByEffort(e.target.checked)}
+                className="rounded accent-zinc-900"
+              />
+              Split by effort
+            </label>
             <ModelGroupByToggle
               name="stats-group-by"
               value={statsGroupBy}
@@ -230,6 +245,7 @@ export default function DashboardPage() {
         <StatsTable
           stats={stats?.by_provider_model || []}
           showModelIn={showStatsModelIn}
+          showEffort={stats?.by_effort ?? statsByEffort}
           showSuccess={!(stats?.ok_only ?? statsOkOnly)}
         />
       </div>
