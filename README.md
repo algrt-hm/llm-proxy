@@ -509,7 +509,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now llm-proxy
 ```
 
-To deploy a new version: `git pull` in the checkout, then `systemctl --user restart llm-proxy`. When the pull changes dependencies, run `uv sync` first, so the service doesn't download them while starting (`claude-agent-sdk` alone is about 150 MB). `make deploy` does all of this and then redeploys the trace viewer (see [Running it under pm2](#running-it-under-pm2)): pull (fast-forward only), `uv sync`, restart the service, then `npm ci && npm run build` in `web/` and `pm2 restart llm-proxy-web`. Run it in a login shell with `LLM_PROXY_DATABASE_URL` exported; it stops at the first failing step, so a failed web build leaves the old viewer running.
+To deploy a new version: `git pull` in the checkout, then `systemctl --user restart llm-proxy`. When the pull changes dependencies, run `uv sync` first, so the service doesn't download them while starting (`claude-agent-sdk` alone is about 150 MB). `make deploy` does all of this and then redeploys the trace viewer (see [Running it under pm2](#running-it-under-pm2)): pull (fast-forward only), `uv sync`, restart the service and wait for it to answer `/health` (it stops here if that takes more than about 5 minutes), then `npm ci && npm run build` in `web/`, both under `nice -n19` so they don't starve the proxy, and `pm2 restart llm-proxy-web`. Run it in a login shell with `LLM_PROXY_DATABASE_URL` exported; it stops at the first failing step, so a failed web build leaves the old viewer running.
 
 Useful commands:
 

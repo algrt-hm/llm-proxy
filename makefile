@@ -161,11 +161,19 @@ lint-web:
 
 # Run on the server from the checkout, in a login shell: pm2 and npm come from
 # nvm, which isn't on a non-interactive PATH. The build needs the database URL.
+# The proxy runs at low priority, so the web build waits until it is up (for at
+# most about 5 minutes) and then runs at low priority too.
 deploy:
 	@if [ -z "$$LLM_PROXY_DATABASE_URL" ]; then echo "LLM_PROXY_DATABASE_URL is not set"; exit 1; fi
 	@command -v pm2 >/dev/null 2>&1 || { echo "pm2 is not on PATH (load nvm first)"; exit 1; }
 	git pull --ff-only
 	uv sync
 	systemctl --user restart llm-proxy
-	cd web && npm ci && nice -n19 npm run build
+	@echo "Waiting for the proxy to answer on port 6969"
+	@n=0; until curl -sf -m 2 -o /dev/null http://localhost:6969/health; do \
+		n=$$((n + 1)); \
+		if [ "$$n" -ge 150 ]; then echo "The proxy did not come up: see journalctl --user -u llm-proxy"; exit 1; fi; \
+		sleep 2; \
+	done
+	cd web && nice -n19 npm ci && nice -n19 npm run build
 	pm2 restart llm-proxy-web
