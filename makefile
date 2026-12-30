@@ -167,5 +167,5 @@ deploy:
 	git pull --ff-only
 	uv sync
 	systemctl --user restart llm-proxy
-	cd web && npm ci && npm run build
+	cd web && npm ci && nice -n19 npm run build
 	pm2 restart llm-proxy-web

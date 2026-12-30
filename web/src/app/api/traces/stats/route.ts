@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import pool from "@/lib/db";
 import { PROVIDER_COLORS } from "@/lib/constants";
 import { FREE_REST_UPSTREAMS, braveCost, estimateCost, getPricer } from "@/lib/pricing";
-import { parseJsonbLateral } from "@/lib/sql";
+import { parseJsonbLateral, requestEffort } from "@/lib/sql";
 import type { ModelGroupBy } from "@/lib/types";
 
 export async function GET(request: NextRequest) {
@@ -45,28 +45,10 @@ export async function GET(request: NextRequest) {
   const num = (path: string) =>
     `CASE WHEN jsonb_typeof(r #> '${path}') = 'number' THEN (r #>> '${path}')::numeric END`;
 
-  // Effort as requested: responses don't report one. Requests are large, so only
-  // those with one of these keys are parsed (inside message text the quotes are
-  // escaped, so it rarely matches), and none unless rows are split by effort.
-  // Embeddings have no effort.
-  const requestLateral = byEffort
-    ? `,
-    ${parseJsonbLateral(
-      "request_json",
-      "q",
-      `provider = ANY(${llmParam}) AND (
-        strpos(request_json, '"reasoning_effort"') > 0
-        OR strpos(request_json, '"reasoning"') > 0
-        OR strpos(request_json, '"thinking"') > 0)`
-    )}`
-    : "";
-  const effort = byEffort
-    ? `CASE WHEN provider = ANY(${llmParam}) AND model NOT ILIKE '%embed%' THEN COALESCE(
-        NULLIF(lower(trim(q ->> 'reasoning_effort')), ''),
-        NULLIF(lower(trim(q #>> '{reasoning,effort}')), ''),
-        CASE WHEN q #>> '{reasoning,enabled}' = 'false' OR q #>> '{thinking,type}' = 'disabled' THEN 'off' END,
-        'default') END`
-    : "NULL::text";
+  // Requests are only parsed when rows are split by effort.
+  const requested = byEffort ? requestEffort(llmParam) : null;
+  const requestLateral = requested ? `,\n    ${requested.lateral}` : "";
+  const effort = requested?.column ?? "NULL::text";
 
   const traces = `WITH raw AS MATERIALIZED (
     SELECT provider,

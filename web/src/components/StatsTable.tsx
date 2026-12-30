@@ -51,7 +51,7 @@ export default function StatsTable({
             {showEffort && (
               <th
                 className="py-2 pr-3 font-medium"
-                title="Reasoning effort as requested; providers don't report the effort used. off: reasoning switched off without an effort. default: neither was sent, so the provider's default applied"
+                title="Reasoning effort as requested or, when none was sent, the model's own default. none, off: no reasoning (off: switched off by the request). on: reasoning on, for a model without effort levels. default: none was sent and the model's default isn't known"
               >
                 Effort (in)
               </th>

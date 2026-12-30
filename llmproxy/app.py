@@ -50,6 +50,7 @@ from .providers import (
 )
 from .rest import log_rest_upstreams, rest_status
 from .rest import router as rest_router
+from .speed import router as speed_router
 from .ratelimit import GeminiRateLimiter, OpenAIRateLimiter, RateLimiter, estimate_tokens
 from .tokens import warm_in_background as warm_tokenizer
 from .retry import (
@@ -174,6 +175,7 @@ app = FastAPI(title="llm-proxy", lifespan=lifespan)
 app.include_router(brave_router)
 app.include_router(rest_router)
 app.include_router(claude_code.router)
+app.include_router(speed_router)
 
 
 @app.get("/health")

@@ -6,6 +6,7 @@ import {
   LATENCY_DOT_COLOR,
   LATENCY_ERROR_COLOR,
   PERCENTILE_LINE_COLORS,
+  REASONING_LABELS,
 } from "@/lib/constants";
 import type { LatencySeries } from "@/lib/types";
 import { formatDate, formatLatency } from "@/lib/utils";
@@ -47,7 +48,7 @@ function percentileLabel(p: number): string {
   return `p${Math.round(p * 100)}`;
 }
 
-function formatTick(ms: number): string {
+export function formatTick(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`;
   const s = ms / 1000;
   return `${s >= 10 || Number.isInteger(s) ? Math.round(s) : s.toFixed(1)}s`;
@@ -61,7 +62,7 @@ function formatTime(ms: number, spanMs: number): string {
   return d.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
 
-function linearTicks(max: number): number[] {
+export function linearTicks(max: number): number[] {
   const rough = max / 4;
   const pow = Math.pow(10, Math.floor(Math.log10(rough)));
   const step = [1, 2, 5, 10].map((m) => m * pow).find((s) => s >= rough) ?? rough;
@@ -177,7 +178,7 @@ export default function LatencyScatter({
         viewBox={`0 0 ${W} ${H}`}
         className={`w-full ${hovered ? "cursor-pointer" : ""}`}
         role="img"
-        aria-label={`Latency over time for ${series.provider}${series.model ? ` ${series.model}` : ""}, ${series.n} requests`}
+        aria-label={`Latency over time for ${series.provider}${series.model ? ` ${series.model}` : ""}${series.effort && series.effort !== "none" ? ` at ${series.effort} effort` : ""}${series.reasoning ? `, ${REASONING_LABELS[series.reasoning]}` : ""}, ${series.n} requests`}
         onMouseMove={(event) => setHover(nearest(event))}
         onMouseLeave={() => setHover(null)}
         onClick={() => hovered && router.push(`/traces/${hovered[0]}`)}

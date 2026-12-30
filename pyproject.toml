@@ -18,6 +18,8 @@ dependencies = [
     "tiktoken>=0.14.0",
     "claude-agent-sdk>=0.2.193",
     "anyio>=4",
+    "numpy>=2.3",
+    "scipy>=1.16",
 ]
 
 [dependency-groups]

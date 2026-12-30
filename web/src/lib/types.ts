@@ -37,7 +37,7 @@ export interface ProviderModelStat {
   model: string | null;
   /** Response model (falling back via modal reported model / requested model for LLM traces without one; Brave endpoint when grouped by model_out; null for REST upstreams) */
   model_out: string | null;
-  /** As requested: the effort sent, "off" when reasoning was switched off without one, "default" when neither was sent; null for embeddings and the pass-throughs, or when not split by effort */
+  /** As requested: the effort sent, "off" when reasoning was switched off without one, the model's own default when neither was sent and it is known (MODEL_DEFAULTS in model-defaults.ts), else "default"; null for embeddings and the pass-throughs, or when not split by effort */
   effort: string | null;
   traces: number;
   avg_ms: number;
@@ -94,10 +94,17 @@ export type LatencyPoint = [number, number, number, number | null, string | null
 
 export type LatencyGroupBy = "model_out" | "provider";
 
+/** Whether responses report reasoning: "unknown" when they don't say */
+export type ReasoningReported = "yes" | "no" | "unknown";
+
 export interface LatencySeries {
   provider: string;
   /** Response model for LLM providers (with fallback for failures without one; null when grouped by provider), endpoint for Brave, first path segment for REST upstreams. */
   model: string | null;
+  /** As in ProviderModelStat.effort; null when not split by effort */
+  effort: string | null;
+  /** null for embeddings and the pass-throughs, or when not split by reasoning */
+  reasoning: ReasoningReported | null;
   n: number;
   // Latency in ms over every request in the window; stddev is the population one.
   mean: number;
@@ -109,8 +116,59 @@ export interface LatencySeries {
 
 export interface LatencyResponse {
   group_by: LatencyGroupBy;
+  by_effort: boolean;
+  /** The requested effort the series are limited to (values as in ProviderModelStat.effort); null for every request */
+  effort: string | null;
+  by_reasoning: boolean;
+  /** The reasoning the series are limited to; null for every request */
+  reasoning: string | null;
   percentiles: number[];
   series: LatencySeries[];
+}
+
+/** One request on the speed page: [trace id, epoch ms, tokens in, tokens out, latency ms, reasoning, effort level, model (out)] */
+export type SpeedPoint = [number, number, number | null, number, number, ReasoningReported, string, string];
+
+/** `latency = startup + per_token * tokens`, in ms, with a 95% range for the start-up time (llmproxy/speed.py) */
+export interface SpeedLine {
+  startup: number;
+  startup_low: number;
+  startup_high: number;
+  per_token: number;
+}
+
+export interface SpeedFit {
+  /** Only when longer output significantly takes longer; otherwise `omitted` says why not */
+  line: SpeedLine | null;
+  omitted: "too_few" | "same_length" | "not_significant" | null;
+  p_value: number | null;
+}
+
+/** What the proxy's /stats/speed returns */
+export interface SpeedFits {
+  min_requests: number;
+  all: SpeedFit;
+  groups: SpeedFit[];
+}
+
+export interface SpeedSeries {
+  /** null for every model together */
+  provider: string | null;
+  model: string | null;
+  /** Effort level, as on the latency page; null when not split by effort */
+  effort: string | null;
+  n: number;
+  /** null when the proxy could not be asked */
+  fit: SpeedFit | null;
+  points: SpeedPoint[];
+}
+
+export interface SpeedResponse {
+  /** Over every model's requests; the page takes its points from the series. */
+  all_fit: SpeedFit | null;
+  /** null when the proxy could not be asked */
+  min_requests: number | null;
+  series: SpeedSeries[];
 }
 
 export interface CacheHitItem {

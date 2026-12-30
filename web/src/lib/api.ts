@@ -9,6 +9,7 @@ import type {
   ModelGroupBy,
   PaginatedResponse,
   ProviderModels,
+  SpeedResponse,
   StatsResponse,
   TraceDetail,
   TraceListItem,
@@ -51,10 +52,29 @@ export async function fetchLatency(
     until?: string;
     ok_only?: string;
     group_by?: LatencyGroupBy;
+    by_effort?: string;
+    effort?: string;
+    by_reasoning?: string;
+    reasoning?: string;
   },
   signal?: AbortSignal
 ): Promise<LatencyResponse | null> {
   const res = await fetch(`${BASE}/latency${qs(params)}`, { signal });
+  if (!res.ok) return null;
+  return res.json();
+}
+
+export async function fetchSpeed(
+  params: {
+    since?: string;
+    until?: string;
+    by_effort?: string;
+    effort?: string;
+    reasoning?: string;
+  },
+  signal?: AbortSignal
+): Promise<SpeedResponse | null> {
+  const res = await fetch(`${BASE}/speed${qs(params)}`, { signal });
   if (!res.ok) return null;
   return res.json();
 }
