@@ -31,7 +31,7 @@ and [any REST API you name](#generic-rest-pass-through). The proxy holds their k
 traces every call and, for the generic route, can cache `GET` responses for a set time.
 
 You select the model/provider via the `model` field
-(Perplexity, OpenAI, OpenRouter, Google Gemini, Cerebras, Anthropic, DeepSeek, Moonshot AI).
+(Perplexity, OpenAI, OpenRouter, Google Gemini, Cerebras, Anthropic, DeepSeek, Moonshot AI, or [your own server](#local-models)).
 
 Model selection supports a provider prefix, e.g. `openai/gpt-4o-mini` or
 `openrouter/openai/gpt-4o-mini`. The older colon form (`openai:gpt-4o-mini`) still
@@ -39,7 +39,7 @@ works but is deprecated and logs a warning.
 If no prefix is provided, `LLM_PROXY_DEFAULT_PROVIDER` is used (defaults to `openai`).
 If the `model` field is omitted or empty, `LLM_PROXY_DEFAULT_MODEL` is used (defaults to `deepseek/deepseek-v4-pro`).
 
-Each provider except Anthropic needs an API key. Base URLs have built-in defaults and can be overridden via:
+Each provider except Anthropic and `local` needs an API key. Base URLs have built-in defaults and can be overridden via:
 - OPENAI_API_KEY / OPENAI_BASE_URL
 - OPENROUTER_API_KEY / OPENROUTER_BASE_URL
 - PERPLEXITY_API_KEY / PERPLEXITY_BASE_URL
@@ -47,6 +47,7 @@ Each provider except Anthropic needs an API key. Base URLs have built-in default
 - CEREBRAS_API_KEY / CEREBRAS_BASE_URL
 - DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL
 - MOONSHOT_API_KEY / MOONSHOT_BASE_URL (Kimi, e.g. `moonshot/kimi-k3.1-pro`; see [below](#moonshot-ai-kimi))
+- LOCAL_BASE_URL and LOCAL_MODELS, and LOCAL_API_KEY if it wants one (a self-hosted server; see [below](#local-models))
 - Anthropic: a Claude Code subscription token, or CLAUDE_CODE_OAUTH_TOKEN as a fallback (see [below](#anthropic-via-claude-code-agent-sdk))
 
 The pass-throughs are not LLM providers and have their own variables (see their sections below):
@@ -167,7 +168,7 @@ Like the proxy, the viewer has no login: anyone who can reach it can replace the
 - **Reasoning:** `reasoning_effort` (`minimal` counts as `low`, then `low` to `max`) or `reasoning.effort` sets `--effort`. `reasoning: {enabled: false}` turns thinking off, `{enabled: true, budget: N}` (or `max_tokens: N`) sets a thinking budget, and `{enabled: true}` asks for adaptive thinking, the same convention as the Gemini adapter. A model that doesn't take a setting answers `400`; Fable's thinking can't be switched off, for instance.
 - **Structured output:** `response_format` `json_schema` becomes `--json-schema`, and the message content is the JSON. `json_object` is structured output that accepts any object.
 - **Output limit:** `max_tokens` or `max_completion_tokens` becomes `CLAUDE_CODE_MAX_OUTPUT_TOKENS`. An answer that reaches it comes back with `finish_reason: "length"`. Claude Code continues a few times before stopping, so that text can be longer than the limit.
-- **Models:** any id Claude Code accepts, either a full id (`claude-fable-5-1`, `claude-opus-5`, `claude-haiku-4-5-20251001`) or an alias (`opus`, `sonnet`, `haiku`, `fable`, `opus[1m]`). `/v1/models/anthropic` lists models.dev's Anthropic models followed by the aliases, with no API key needed.
+- **Models:** any id Claude Code accepts, either a full id (`claude-fable-5-1`, `claude-opus-5`, `claude-haiku-4-5-20251001`) or an alias (`opus`, `sonnet`, `haiku`, `fable`, `opus[1m]`). `/v1/models/anthropic` lists models.dev's Anthropic models followed by the aliases (with the model each one runs in `resolves_to`), with no API key needed.
 
 ### Responses
 
@@ -247,6 +248,41 @@ Requests are passed through unchanged, so Moonshot's own rules for `kimi-k3.1-pr
 
 Keys from `platform.kimi.ai` (used here) and `platform.kimi.com` (China) are not interchangeable; for
 the latter, set `MOONSHOT_BASE_URL=https://api.moonshot.cn/v1`.
+
+## Local models
+
+`local/<model>` goes to a self-hosted OpenAI-compatible server, such as llama-swap, vLLM or llama.cpp:
+
+```bash
+LOCAL_BASE_URL=http://gpu-box:8080/v1
+LOCAL_MODELS=glm-5.3-flash
+```
+
+- **Only the models in `LOCAL_MODELS`** (comma-separated, exact names) can be requested or are listed; any other gets a 404 without reaching the server. This is because llama-swap loads a model when it is first requested, and may unload another to make room.
+- **No key needed.** Set `LOCAL_API_KEY` (and `LOCAL_AUTH_HEADER` etc.) only if the server asks for one. Without both variables above, `local/` requests get a 503.
+- **Chat and embeddings** are passed through unchanged, so streaming, tools and `reasoning_effort` work if the server supports them.
+- **Aliases:** llama-swap's work too, listed with the model they stand for in `resolves_to` (`local/glm-5.3-flash` → `local/llm_glm-5.3-flash-pp`). That model needs its own entry in `LOCAL_MODELS` to be requested by its full name.
+- The trace viewer shows its cost as $0.
+
+After changing either, restart the proxy and call `/v1/models?refresh=true` once, as the model list may be cached.
+
+## Provider balances
+
+`GET /balances` returns the prepaid credit left with the providers that report it: OpenRouter (`/credits`), DeepSeek (`/user/balance`) and Moonshot (`/users/me/balance`). OpenAI and Cerebras have no balance endpoint.
+
+```json
+{
+  "checked_at": "2026-12-31T12:12:13Z",
+  "providers": [
+    {"provider": "openrouter", "balances": [{"currency": "USD", "available": 12.5, "breakdown": {"purchased": 20.0, "used": 7.5}}], "error": null},
+    {"provider": "deepseek", "balances": [], "error": "no API key configured"}
+  ]
+}
+```
+
+- It uses each provider's normal `<PROVIDER>_API_KEY` and base URL. An OpenRouter organization account needs a management key, or one created by an admin.
+- The providers are asked at the same time on every call (nothing is cached), with 10 seconds each. One that fails has its reason in `error` and doesn't affect the others.
+- `balances` has one entry per currency: DeepSeek can hold both USD and CNY. Moonshot's reply names no currency, so it follows the base URL: CNY for `api.moonshot.cn`, otherwise USD.
 
 ## Brave Search pass-through
 
@@ -452,6 +488,9 @@ Clients that probe for Ollama or llama.cpp endpoints (e.g. Open WebUI) will also
 
 Model lists are fetched at startup and cached to `LLM_PROXY_MODELS_CACHE`. The running process re-fetches them in the background once the cache is 24 h old without blocking discovery endpoints, and `GET /v1/models?refresh=true` (also `/api/v1/models`, or `/v1/models/{provider}?refresh=true` to refresh only that provider) forces an immediate re-fetch with concurrent refreshes coalesced. If a provider returns an empty list on a refresh, its previous list is kept.
 
+- **Aliases** have a `resolves_to` field with the model they currently run: `openrouter/~z-ai/glm-latest` → `openrouter/z-ai/glm-5.4`, `anthropic/opus` → `anthropic/claude-opus-5-5`. OpenRouter's come from its model list, and Claude Code's from the installed CLI (asked without sending a prompt). Both are as of the last fetch.
+- **OpenRouter duplicates are left out** of `/v1/models`, `/api/v1/models` and `/api/tags`: an OpenRouter model is hidden when its maker's own API (OpenAI, Anthropic, DeepSeek, Moonshot, Gemini, Perplexity) is configured here and lists the same model. An alias counts as the model it resolves to, and a variant (`:batch`, `:tee`) or dated snapshot as its base model. Models the maker's API doesn't list stay (e.g. `openrouter/moonshotai/kimi-k2.6`). `/v1/models/openrouter` lists everything, and hidden models can still be requested, for example to use tools with a Claude model, which `anthropic/` doesn't support.
+
 ## Running as a systemd service
 
 The proxy runs as a systemd **user** service (no root required), configured for the Postgres backend on port `6969`:
@@ -535,16 +574,16 @@ Note: when the service is running it holds port `6969`, so stop it first (`syste
 
 - `make ping-providers` (proxy chat smoke test; uses credits). Needs a running proxy and one `LLM_PROXY_TEST_MODEL_<PROVIDER>` variable per provider to test, e.g. `LLM_PROXY_TEST_MODEL_OPENAI=gpt-5-nano make ping-providers`.
 - `make ping-providers-all` (same, with the cheap default models set in the makefile: `CHEAP_<PROVIDER>_MODEL`)
-- Optional for both, and for `make validate-keys`: `LLM_PROXY_TEST_PROVIDERS` (comma-separated subset), `LLM_PROXY_TEST_TIMEOUT_S` (default 60 for the ping, 30 for validation). `LLM_PROXY_TEST_FORCE_ALL=1` runs a provider even when its key is not set locally.
+- Optional for both, and for `make validate-keys`: `LLM_PROXY_TEST_PROVIDERS` (comma-separated subset), `LLM_PROXY_TEST_TIMEOUT_S` (default 60 for the ping, 30 for validation). `LLM_PROXY_TEST_FORCE_ALL=1` runs a provider even when its key is not set locally. The ping skips `local` when the proxy has no local server set up (`LOCAL_BASE_URL` and `LOCAL_MODELS`), unless that variable is set.
 - Ping targets use `LLM_PROXY_BASE_URL=http://localhost:6969` and the ping script normalizes local base URLs to port `6969`.
 - `make validate-keys` (direct upstream key validation; free/read-only endpoints). For anthropic it reports whether a Claude Code token is saved in the database at `LLM_PROXY_DB_URL`, or set in `CLAUDE_CODE_OAUTH_TOKEN`.
 - On server startup, llm-proxy runs the same free/read-only key validation logic as `make validate-keys` and caches results in-memory for the lifetime of the process.
 
 ## Web frontend
 
-A Next.js trace viewer runs on port `3123` and queries Postgres directly (no FastAPI dependency).
+A Next.js trace viewer runs on port `3123` and queries Postgres directly; only the Speed and Balances pages also use the proxy.
 
-The frontend reads `LLM_PROXY_DATABASE_URL` for its Postgres connection string (plain `postgresql://`, not the `+asyncpg` variant used by the Python backend). The Speed page also calls the proxy, at `LLM_PROXY_URL` (default `http://localhost:6969`; a trailing `/v1` is fine), for its regressions.
+The frontend reads `LLM_PROXY_DATABASE_URL` for its Postgres connection string (plain `postgresql://`, not the `+asyncpg` variant used by the Python backend). The Speed page also calls the proxy, at `LLM_PROXY_URL` (default `http://localhost:6969`; a trailing `/v1` is fine), for its regressions, and the Balances page for the balances.
 
 ```bash
 export LLM_PROXY_DATABASE_URL="postgresql://postgres@myhost/llm-proxy"
@@ -576,7 +615,7 @@ pm2 save
 - `pm2 save` writes the process list that `pm2 resurrect` restores, which is what brings the viewer back after a reboot (run `pm2 resurrect` from `pm2 startup`, or from a systemd unit).
 - After pulling a change to `web/`: `npm ci && npm run build && pm2 restart llm-proxy-web`, with the variable exported, or `make deploy` from the checkout to pull and redeploy both the proxy and the viewer.
 
-Pages: Dashboard (`/`), Traces (`/traces` — split-pane with inline detail), Latency (`/latency` — one scatter plot per provider and response model (Model (out), default — Brave endpoint or REST upstream first path segment, so every TfL `Journey/...` request is one plot) or per provider: a dot per request over time, with lines at the 50th, 75th, 90th, 95th and 99th percentiles, computed in Postgres; successful requests only by default (toggleable), "Split by effort" (per-model plots only; on by default, unlike the dashboard's, since a model at two efforts is in effect two models) for a plot per requested reasoning effort and, above the plots, a bar chart of mean latency per model and effort (on the same log or linear scale; lighter bars: fewer than 10 requests), always split by Reasoning (out), whether the response reports reasoning (reasoning tokens or text), since a model can skip it at any effort (`not reported` when the response doesn't say, unless reasoning was requested off or the model doesn't reason by default), Effort (in) and Reasoning (out) filters to compare models on the same footing (efforts take the same levels as the dashboard's, below, but its `off`, `none` and `on` are one "no level" here, as Reasoning (out) tells them apart; embeddings, Brave and REST upstreams have neither, so any choice but All hides them), with splitting or filtering by either roughly doubling the load time over long ranges, log or linear scale, click a dot to open its trace), Speed (`/speed` — latency against output tokens (reasoning included), a dot per successful LLM request, with a line fitted over every model's calls together and one per model and effort ("Split by effort", on by default): where it meets zero tokens is the start-up time, its slope the time per token. The fit is Theil-Sen, as least squares follows the few very slow calls; a plot and its line are only shown with 10 requests or more and when latency rises with length at the 95% level (Kendall's test), and a note at the bottom of the page lists those left out and why; the statistics are done by the proxy with scipy (`llmproxy/speed.py`, `POST /stats/speed`), reached at `LLM_PROXY_URL` (default `http://localhost:6969`), and without it the page shows the dots alone), Cache Hits (`/cache-hits` — split-pane with inline detail), Cache Settings (`/cache-settings` — what the proxy caches and for how long: each REST upstream's cache time and extra forwarded headers, Brave (never cached) and the LLM response cache, with upstream calls, cache hits and hit rate over the chosen period; an upstream with traffic that is no longer configured is listed as not configured; the settings come from a snapshot the proxy saves at startup, so they show the configuration of the running proxy), Claude Code (`/claude-code` — see live subscription usage merged from the proxy and Claude Code's `statusLine` hook, inspect the proxy's last Claude Code request, and save or remove the subscription token for `anthropic/` requests). The Claude Code page is the viewer's only write: it stores the token in the `settings` table, which the proxy creates at startup.
+Pages: Dashboard (`/`), Traces (`/traces` — split-pane with inline detail), Latency (`/latency` — one scatter plot per provider and response model (Model (out), default — Brave endpoint or REST upstream first path segment, so every TfL `Journey/...` request is one plot) or per provider: a dot per request over time, with lines at the 50th, 75th, 90th, 95th and 99th percentiles, computed in Postgres; successful requests only by default (toggleable), "Split by effort" (per-model plots only; on by default, unlike the dashboard's, since a model at two efforts is in effect two models) for a plot per requested reasoning effort and, above the plots, a bar chart of mean latency per model and effort (on the same log or linear scale; lighter bars: fewer than 10 requests), always split by Reasoning (out), whether the response reports reasoning (reasoning tokens or text), since a model can skip it at any effort (`not reported` when the response doesn't say, unless reasoning was requested off or the model doesn't reason by default), Effort (in) and Reasoning (out) filters to compare models on the same footing (efforts take the same levels as the dashboard's, below, but its `off`, `none` and `on` are one "no level" here, as Reasoning (out) tells them apart; embeddings, Brave and REST upstreams have neither, so any choice but All hides them), with splitting or filtering by either roughly doubling the load time over long ranges, log or linear scale, click a dot to open its trace), Speed (`/speed` — latency against output tokens (reasoning included), a dot per successful LLM request, with a line fitted over every model's calls together and one per model and effort ("Split by effort", on by default): where it meets zero tokens is the start-up time, its slope the time per token. The fit is Theil-Sen, as least squares follows the few very slow calls; a plot and its line are only shown with 10 requests or more and when latency rises with length at the 95% level (Kendall's test), and a note at the bottom of the page lists those left out and why; the statistics are done by the proxy with scipy (`llmproxy/speed.py`, `POST /stats/speed`), reached at `LLM_PROXY_URL` (default `http://localhost:6969`), and without it the page shows the dots alone), Cache Hits (`/cache-hits` — split-pane with inline detail), Cache Settings (`/cache-settings` — what the proxy caches and for how long: each REST upstream's cache time and extra forwarded headers, Brave (never cached) and the LLM response cache, with upstream calls, cache hits and hit rate over the chosen period; an upstream with traffic that is no longer configured is listed as not configured; the settings come from a snapshot the proxy saves at startup, so they show the configuration of the running proxy), Claude Code (`/claude-code` — see live subscription usage merged from the proxy and Claude Code's `statusLine` hook, inspect the proxy's last Claude Code request, and save or remove the subscription token for `anthropic/` requests), Balances (`/balances` — prepaid credit left at OpenRouter, DeepSeek and Moonshot, from the proxy's [`GET /balances`](#provider-balances)). The Claude Code page is the viewer's only write: it stores the token in the `settings` table, which the proxy creates at startup.
 
 The dashboard's By Provider / Model and Cache Hit Rates tables each let you switch between grouping by response model (Model (out), the default, which hides the Model (in) column) and requested model (Model (in), with Model (out) the model the responses most often report, e.g. `gpt-5-nano` → `gpt-5-nano-2025-08-07`); a REST upstream is a single row, and Brave stays per endpoint. By Provider / Model defaults to successful calls only (toggleable; the Success column is hidden while it is on, since every row would read 100%). Its "Split by effort" checkbox (off by default, as it makes many more rows and roughly doubles the load time over long ranges) adds an Effort (in) column with one row per requested reasoning effort: the `reasoning_effort` or `reasoning.effort` the client sent, `off` when reasoning was switched off without one (`reasoning: {enabled: false}` or `thinking: {type: "disabled"}`), or `default` when neither was sent. For models whose own default is confirmed (`web/src/lib/model-defaults.ts`, with sources), requests that sent neither count under that instead: an effort, `none` for a model that doesn't reason unless asked, or `on` for one that reasons but has no effort levels. Claude's defaults differ between Anthropic's API (used until 13 Dec 2026) and Claude Code, so the table lists both. Add new models there, or they show as `default`. Providers don't report the effort they used, so there is no Effort (out). Cache Hit Rates hides 0-hit rows by default (toggleable). Below Cache Hit Rates, an API Failures table summarizes failed requests (`status_code` null or `>= 400`) by provider, response model (Model (out), resolved as in By Provider / Model; Brave endpoint; REST endpoint prefix) and status with the latest error and trace link. The Est. Cost column, and the cost-by-provider chart, are in USD and come from one of:
 
@@ -617,6 +656,7 @@ Token counts for LLM traces come from the `usage` object in the response. Brave 
 │  ├─ conftest.py           # Stands a whitespace tokenizer in for tiktoken, so tests stay offline
 │  ├─ test_cache_settings.py # Cache settings snapshot for the viewer: per-upstream cache times, no keys, save never fails
 │  ├─ test_claude_code.py   # anthropic via Claude Code: prompt flattening, options, outcomes, retries, streaming, concurrency, settings
+│  ├─ test_balances.py      # Provider balances: parsing per provider, keys sent, one failing leaves the others
 │  ├─ test_brave.py         # Brave pass-through: forwarding, validation, tracing, retries, pacing, timeouts
 │  ├─ test_gemini.py        # Gemini config builder tests (thinking/reasoning)
 │  ├─ test_ratelimit.py     # Rate limiter tests (RPM/TPM, per-model limits, prefix matching, eviction, retry integration)
@@ -631,6 +671,7 @@ Token counts for LLM traces come from the `usage` object in the response. Brave 
 ├─ llmproxy/
 │  ├─ __init__.py           # Package version
 │  ├─ app.py                # FastAPI app, routing, proxy logic (chat + embeddings), compatibility endpoints, streaming SSE parse
+│  ├─ balances.py           # GET /balances: prepaid credit at OpenRouter, DeepSeek and Moonshot, for the viewer's Balances page
 │  ├─ brave.py              # Brave Search pass-through (/brave/res/v1/{path}) + per-second pacer
 │  ├─ cache_settings.py     # Snapshot of what is cached and for how long, saved at startup for the viewer's Cache Settings page
 │  ├─ claude_code.py        # anthropic transport: Claude Agent SDK (Claude Code CLI) with a subscription token
@@ -657,9 +698,10 @@ Token counts for LLM traces come from the `usage` object in the response. Brave 
    ├─ package.json           # Frontend deps (next, react, tailwindcss, pg)
    ├─ next.config.ts         # Next.js config
    ├─ src/lib/db.ts          # Shared Postgres pool (pg.Pool, LLM_PROXY_DATABASE_URL)
-   ├─ src/app/               # Pages: dashboard (/), traces (split-pane), latency (scatter per model), cache hits (split-pane), cache settings, Claude Code token + status
+   ├─ src/app/               # Pages: dashboard (/), traces (split-pane), latency (scatter per model), cache hits (split-pane), cache settings, Claude Code token + status, balances
    ├─ src/app/api/traces/    # API routes querying Postgres directly
    ├─ src/app/api/claude-code/ # GET/PUT/DELETE the Claude Code token in the settings table
+   ├─ src/app/api/balances/  # GET the provider balances from the proxy
    ├─ src/app/api/cache-settings/ # GET the proxy's cache settings snapshot + upstream calls and cache hits per provider
    └─ src/components/        # Nav, JsonTree, BarChart, LatencyScatter, MeanLatencyBars, TraceTable, CacheHitDetailPanel, filters, badges
 ```

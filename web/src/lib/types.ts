@@ -305,3 +305,17 @@ export interface CacheSettingsResponse {
   settings: CacheSettings | null;
   usage: CacheUsage[];
 }
+
+export interface Balance {
+  currency: string;
+  available: number;
+  /** What `available` is made up of, by the provider's own terms. */
+  breakdown: Record<string, number>;
+}
+
+/** What the proxy's /balances returns (llmproxy/balances.py) */
+export interface BalancesResponse {
+  checked_at: string;
+  /** `balances` has one entry per currency, none when `error` is set. */
+  providers: { provider: string; balances: Balance[]; error: string | null }[];
+}

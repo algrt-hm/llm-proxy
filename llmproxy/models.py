@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from os import getenv
@@ -11,8 +12,9 @@ import anyio
 import httpx
 from google import genai
 
+from . import claude_code
 from .constants import PACKAGE_NAME
-from .providers import PROVIDERS, ProviderConfig, build_auth, get_provider_config
+from .providers import LOCAL, PROVIDERS, ProviderConfig, build_auth, get_provider_config
 
 LOGGER = logging.getLogger(PACKAGE_NAME)
 CACHE_MAX_AGE = timedelta(hours=24)
@@ -43,6 +45,19 @@ PERPLEXITY_MODELS: ModelList = [
 # no API key: its list is models.dev's Anthropic models plus the CLI's aliases.
 ANTHROPIC = "anthropic"
 CLAUDE_CODE_ALIASES = ("default", "fable", "opus", "sonnet", "haiku", "opus[1m]", "sonnet[1m]")
+
+OPENROUTER = "openrouter"
+# OpenRouter author -> the provider that is that author's own API.
+OPENROUTER_AUTHORS = {
+    "anthropic": "anthropic",
+    "deepseek": "deepseek",
+    "google": "gemini",
+    "moonshotai": "moonshot",
+    "openai": "openai",
+    "perplexity": "perplexity",
+}
+# DeepSeek's dated snapshots: "deepseek-v4-pro-0813".
+_SNAPSHOT_RE = re.compile(r"-\d{4}$")
 
 
 def _unix_to_iso(ts: int | float | None) -> str | None:
@@ -80,11 +95,22 @@ async def _fetch_gemini(api_key: str) -> ModelList:
     return await anyio.to_thread.run_sync(lambda: _list_gemini_models_sync(api_key))
 
 
+def _openrouter_alias_target(item: dict[str, Any]) -> str | None:
+    """The model a ``~author/family-latest`` alias currently redirects to."""
+    slug = (item.get("alias_target") or {}).get("slug")
+    if not slug:
+        return None
+    # The slug leaves out the variant: "~z-ai/glm-latest:free" gives "z-ai/glm-5.3".
+    _, colon, variant = item["id"].partition(":")
+    return f"{slug}{colon}{variant}"
+
+
 def _parse_openrouter_model(item: dict[str, Any]) -> dict[str, Any]:
     pricing = item.get("pricing") or {}
     arch = item.get("architecture") or {}
     return _model_entry(
         item["id"],
+        resolves_to=_openrouter_alias_target(item),
         name=item.get("name"),
         created=_unix_to_iso(item.get("created")),
         description=item.get("description"),
@@ -98,32 +124,43 @@ def _parse_openrouter_model(item: dict[str, Any]) -> dict[str, Any]:
 def _parse_openai_model(item: dict[str, Any]) -> dict[str, Any]:
     return _model_entry(
         item["id"],
+        # DeepSeek's says which model an id stands for: "deepseek-flash" is "DeepSeek-V4.1-Flash".
+        name=item.get("name"),
         created=_unix_to_iso(item.get("created")),
         owned_by=item.get("owned_by"),
     )
 
 
-async def _fetch_openai_format(
-    client: httpx.AsyncClient,
-    config: ProviderConfig,
-    *,
-    parser: Any = _parse_openai_model,
-    extra_headers: dict[str, str] | None = None,
-) -> ModelList:
+def _parse_local_model(item: dict[str, Any]) -> ModelList:
+    """The model and its aliases, as llama-swap describes them; other servers give little beyond the id."""
+    model = _model_entry(
+        item["id"],
+        name=item.get("name"),
+        created=_unix_to_iso(item.get("created")),
+        context_length=item.get("context_length"),
+    )
+    aliases = ((item.get("meta") or {}).get("llamaswap") or {}).get("aliases") or []
+    return [model, *({**model, "id": alias, "resolves_to": item["id"]} for alias in aliases)]
+
+
+async def _fetch_model_items(client: httpx.AsyncClient, config: ProviderConfig) -> list[dict[str, Any]]:
     url = f"{config.base_url.rstrip('/')}/models"
     headers, params = build_auth(config)
-    if extra_headers:
-        headers.update(extra_headers)
-
     response = await client.get(url, headers=headers or None, params=params or None)
     response.raise_for_status()
-    data = response.json()
-    models = [parser(item) for item in data.get("data", [])]
+    return response.json().get("data", [])
+
+
+async def _fetch_openai_format(client: httpx.AsyncClient, config: ProviderConfig, *, parser: Any = _parse_openai_model) -> ModelList:
+    models = [parser(item) for item in await _fetch_model_items(client, config)]
     return sorted(models, key=lambda m: m["id"])
 
 
-def anthropic_models(models_dev: dict) -> ModelList:
-    """models.dev's Anthropic models, then the Claude Code aliases (``opus``, ``sonnet[1m]``...)."""
+def anthropic_models(models_dev: dict, aliases: dict[str, str]) -> ModelList:
+    """models.dev's Anthropic models, then the Claude Code aliases (``opus``, ``sonnet[1m]``...).
+
+    *aliases* says which model each alias runs (``claude_code.resolve_aliases``).
+    """
     provider_models = (models_dev.get(_MODELS_DEV_PROVIDERS[ANTHROPIC]) or {}).get("models")
     models: ModelList = []
     if isinstance(provider_models, dict):
@@ -138,16 +175,19 @@ def anthropic_models(models_dev: dict) -> ModelList:
                 )
             )
     models.sort(key=lambda m: m["id"])
-    models.extend(_model_entry(alias, display_name="Claude Code alias") for alias in CLAUDE_CODE_ALIASES)
+    for alias in CLAUDE_CODE_ALIASES:
+        # "opus[1m]" is the same model with the 1M context window.
+        target = aliases.get(alias) or aliases.get(alias.removesuffix("[1m]"))
+        models.append(_model_entry(alias, resolves_to=target, display_name="Claude Code alias"))
     return models
 
 
 async def fetch_models(name: str, client: httpx.AsyncClient) -> ModelList:
     if name == ANTHROPIC:
-        return anthropic_models(await _fetch_models_dev(client))
+        return anthropic_models(await _fetch_models_dev(client), await claude_code.resolve_aliases())
 
     config = get_provider_config(name)
-    if not config.api_key:
+    if config.missing:
         return []
 
     if name == "gemini":
@@ -156,11 +196,11 @@ async def fetch_models(name: str, client: httpx.AsyncClient) -> ModelList:
     if name == "perplexity":
         return list(PERPLEXITY_MODELS)
 
-    if not config.base_url:
-        return []
-
-    if name == "openrouter":
+    if name == OPENROUTER:
         return await _fetch_openai_format(client, config, parser=_parse_openrouter_model)
+
+    if name == LOCAL:
+        return [m for item in await _fetch_model_items(client, config) for m in _parse_local_model(item) if config.allows(m["id"])]
 
     # openai, cerebras, deepseek, moonshot — standard OpenAI format
     return await _fetch_openai_format(client, config)
@@ -238,12 +278,12 @@ def _enrich_models(
 async def fetch_all_models(providers: Collection[str] | None = None) -> dict[str, ModelList]:
     target_providers = PROVIDERS if providers is None else tuple(p for p in PROVIDERS if p in providers)
     async with httpx.AsyncClient(timeout=FETCH_TIMEOUT_S) as client:
-        # Determine which providers have keys configured (anthropic needs none).
+        # Determine which providers are configured (anthropic is listed regardless).
         names: list[str] = []
         for name in target_providers:
             config = get_provider_config(name)
-            if name != ANTHROPIC and not config.api_key:
-                LOGGER.info("Skipping model fetch for %s (no API key)", name)
+            if name != ANTHROPIC and config.missing:
+                LOGGER.info("Skipping model fetch for %s (no %s)", name, config.missing)
                 continue
             names.append(name)
 
@@ -258,6 +298,7 @@ async def fetch_all_models(providers: Collection[str] | None = None) -> dict[str
 
         # Fetch selected providers (+ models.dev if any selected provider uses it) concurrently.
         # anthropic's list is built from models.dev afterwards rather than fetched.
+        aliases_task = asyncio.create_task(claude_code.resolve_aliases()) if ANTHROPIC in names else None
         provider_tasks = [_safe_fetch(n) for n in names if n != ANTHROPIC]
         if any(n in _MODELS_DEV_PROVIDERS for n in names):
             all_results = await asyncio.gather(*provider_tasks, _fetch_models_dev(client))
@@ -267,14 +308,42 @@ async def fetch_all_models(providers: Collection[str] | None = None) -> dict[str
             all_results = await asyncio.gather(*provider_tasks)
             models_dev = {}
             fetched = dict(all_results)
-        if ANTHROPIC in names:
-            fetched[ANTHROPIC] = anthropic_models(models_dev)
+        if aliases_task is not None:
+            fetched[ANTHROPIC] = anthropic_models(models_dev, await aliases_task)
             LOGGER.info("Listed %d models for %s (models.dev + Claude Code aliases)", len(fetched[ANTHROPIC]), ANTHROPIC)
         results: dict[str, ModelList] = {n: fetched[n] for n in names}
 
         lookup = _build_context_lookup(models_dev)
         _enrich_models(results, lookup)
     return results
+
+
+def _comparable(name: str) -> str:
+    """Spelling differs between lists: "claude-opus-5.6" / "claude-opus-5-6", "DeepSeek-V4.1-Flash"."""
+    return name.lower().replace(".", "-")
+
+
+def without_openrouter_duplicates(models: dict[str, ModelList], *, unusable: Collection[str] = ()) -> dict[str, ModelList]:
+    """*models* without the OpenRouter entries whose maker's own API lists the same model.
+
+    An alias counts as the model it resolves to, and a variant (``:batch``,
+    ``:tee``) or dated snapshot as its base model. Providers in *unusable*
+    don't count as offering anything.
+    """
+    direct: dict[str, set[str]] = {}
+    for author, provider in OPENROUTER_AUTHORS.items():
+        entries = [] if provider in unusable else models.get(provider, [])
+        direct[author] = {_comparable(m[key].removeprefix("models/")) for m in entries for key in ("id", "name") if m.get(key)}
+
+    def is_duplicate(entry: dict[str, Any]) -> bool:
+        author, _, model = (entry.get("resolves_to") or entry["id"]).partition("/")
+        base = _comparable(model.partition(":")[0])
+        names = direct.get(author, set())
+        return base in names or _SNAPSHOT_RE.sub("", base) in names
+
+    if OPENROUTER not in models:
+        return models
+    return {**models, OPENROUTER: [m for m in models[OPENROUTER] if not is_duplicate(m)]}
 
 
 def _merge_models(

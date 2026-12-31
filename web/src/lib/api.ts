@@ -1,5 +1,6 @@
 import type {
   ApiFailuresResponse,
+  BalancesResponse,
   CacheHitItem,
   ClaudeCodeInfo,
   CacheHitStatsResponse,
@@ -178,4 +179,12 @@ export async function fetchCacheSettings(
   const res = await fetch(`/api/cache-settings${qs(params)}`, { cache: "no-store", signal });
   if (!res.ok) return null;
   return res.json();
+}
+
+/** The balances, or `{ error }` with the server's message; rejects on a network failure. */
+export async function fetchBalances(): Promise<BalancesResponse | { error: string }> {
+  const res = await fetch("/api/balances", { cache: "no-store" });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || body === null) return { error: body?.error ?? `Request failed (${res.status})` };
+  return body;
 }

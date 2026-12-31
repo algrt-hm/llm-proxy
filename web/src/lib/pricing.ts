@@ -106,9 +106,10 @@ export function estimateCost(
   );
 }
 
-// REST upstreams that charge nothing; any other upstream stays unpriced.
+// Upstreams that charge nothing: the self-hosted LLM server, and these REST
+// ones (any other REST upstream stays unpriced).
 // The public Nominatim and OSRM demo servers are free under OSMF's usage policy.
-export const FREE_REST_UPSTREAMS = new Set(["tfl", "bbc_weather", "bbc_locator", "nominatim", "osrm"]);
+export const FREE_UPSTREAMS = new Set(["local", "tfl", "bbc_weather", "bbc_locator", "nominatim", "osrm"]);
 
 // Brave Search API, per its pricing page (api-dashboard.search.brave.com/documentation/pricing):
 // prepaid per call, billed for successful calls. The $5 monthly credit is not

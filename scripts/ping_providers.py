@@ -15,6 +15,7 @@ PROVIDERS = (
     "anthropic",
     "deepseek",
     "moonshot",
+    "local",
 )
 BOOL_TRUE = {"1", "true", "yes", "y", "on"}
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -28,6 +29,9 @@ def _bool_env(name: str) -> bool:
 def _provider_api_key_envs(name: str) -> tuple[str, ...]:
     if name == "anthropic":
         # Claude Code token: saved on the dashboard, so nothing to check locally.
+        return ()
+    if name == "local":
+        # Usually has no key; only the proxy needs its address.
         return ()
     if name == "gemini":
         return ("GEMINI_API_KEY", "GOOGLE_API_KEY")
@@ -66,8 +70,16 @@ def _should_test_provider(name: str) -> bool:
     if _bool_env("LLM_PROXY_TEST_FORCE_ALL"):
         return True
     envs = _provider_api_key_envs(name)
-    # No local key to look for (anthropic): the proxy answers 503 if it has no token.
+    # No key to look for here (anthropic, local): the proxy answers 503 if it isn't set up.
     return not envs or any(os.getenv(env_name) for env_name in envs)
+
+
+def _local_not_set_up(name: str, status_code: int, payload: Any) -> bool:
+    """The proxy's answer when it has no LOCAL_BASE_URL or LOCAL_MODELS: only it knows, and the server is optional."""
+    if name != "local" or status_code != 503 or not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    return isinstance(error, dict) and "is not configured" in str(error.get("message"))
 
 
 def _model_for_provider(name: str) -> str | None:
@@ -144,6 +156,11 @@ def main() -> int:
                     response_payload = response.json()
                 except json.JSONDecodeError:
                     response_payload = None
+
+            if _local_not_set_up(provider, response.status_code, response_payload) and not _bool_env("LLM_PROXY_TEST_FORCE_ALL"):
+                print(f"[SKIP] {provider}: not set up on the proxy (LOCAL_BASE_URL and LOCAL_MODELS; set LLM_PROXY_TEST_FORCE_ALL=1 to fail instead)")
+                skipped += 1
+                continue
 
             if response.status_code >= 400 or _is_error_payload(response_payload):
                 snippet = response_text[:500] if response_text else "<empty>"

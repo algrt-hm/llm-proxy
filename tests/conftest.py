@@ -1,5 +1,6 @@
 import pytest
 
+from llmproxy import claude_code
 from llmproxy import tokens as tokens_module
 
 
@@ -16,3 +17,15 @@ def fake_tokenizer(monkeypatch):
     monkeypatch.setattr(tokens_module, "_encoding", WhitespaceEncoding)
     # The live path counts only once warm() has loaded the encoding.
     monkeypatch.setattr(tokens_module, "_ready", True)
+
+
+@pytest.fixture(autouse=True)
+def cli_models(monkeypatch) -> list[dict]:
+    """What the Claude Code CLI says its aliases run, without starting it. Tests can change the list."""
+    models = [{"value": "default", "resolvedModel": "claude-opus-5-5"}, {"value": "opus", "resolvedModel": "claude-opus-5-5"}]
+
+    async def fake_list_cli_models() -> list[dict]:
+        return models
+
+    monkeypatch.setattr(claude_code, "list_cli_models", fake_list_cli_models)
+    return models

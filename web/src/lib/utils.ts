@@ -35,6 +35,11 @@ export function formatCost(usd: number): string {
   return "<$0.0001";
 }
 
+/** An account balance, to the cent: (12.5, "USD") → "$12.50". */
+export function formatMoney(amount: number, currency: string): string {
+  return amount.toLocaleString("en-US", { style: "currency", currency });
+}
+
 export function successRate(ok: number, total: number): string {
   if (total === 0) return "—";
   // Rounding would show 99.5%+ as 100% and under 0.5% as 0%; keep those two

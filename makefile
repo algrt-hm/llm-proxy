@@ -34,6 +34,7 @@ CHEAP_CEREBRAS_MODEL = inkling-2-small
 CHEAP_ANTHROPIC_MODEL = claude-haiku-4-5-20251001
 CHEAP_DEEPSEEK_MODEL = deepseek-v4-flash
 CHEAP_MOONSHOT_MODEL = kimi-k3.1-pro
+CHEAP_LOCAL_MODEL = glm-5.3-flash
 
 run-sqlite:
 	LLM_PROXY_PORT=6969 nice -n20 uv run python main.py
@@ -57,6 +58,7 @@ ping-providers-all:
 	LLM_PROXY_TEST_MODEL_ANTHROPIC=$(CHEAP_ANTHROPIC_MODEL) \
 	LLM_PROXY_TEST_MODEL_DEEPSEEK=$(CHEAP_DEEPSEEK_MODEL) \
 	LLM_PROXY_TEST_MODEL_MOONSHOT=$(CHEAP_MOONSHOT_MODEL) \
+	LLM_PROXY_TEST_MODEL_LOCAL=$(CHEAP_LOCAL_MODEL) \
 	uv run python scripts/ping_providers.py
 
 stop:

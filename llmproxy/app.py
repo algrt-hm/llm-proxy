@@ -16,6 +16,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__, cache_settings, claude_code
+from .balances import router as balances_router
 from .brave import brave_status
 from .brave import router as brave_router
 from .errors import error_response
@@ -39,7 +40,7 @@ from .openai import (
     build_openai_stream_chunk,
     usage_to_openai,
 )
-from .models import CACHE_MAX_AGE, get_or_fetch_models, refresh_provider_models
+from .models import CACHE_MAX_AGE, get_or_fetch_models, refresh_provider_models, without_openrouter_duplicates
 from .providers import (
     PROVIDERS,
     build_auth,
@@ -176,6 +177,7 @@ app.include_router(brave_router)
 app.include_router(rest_router)
 app.include_router(claude_code.router)
 app.include_router(speed_router)
+app.include_router(balances_router)
 
 
 @app.get("/health")
@@ -228,9 +230,27 @@ async def _get_provider_models(
     return await _refresh_models(request.app, requested_at=requested_at, provider=provider)
 
 
+def _prefixed(provider: str, model: dict[str, Any]) -> dict[str, Any]:
+    """A model with its ids as clients send them: ``provider/model``."""
+    entry = {**model, "id": f"{provider}/{model['id']}", "owned_by": provider}
+    if target := model.get("resolves_to"):
+        entry["resolves_to"] = f"{provider}/{target}"
+    return entry
+
+
+async def _choices(models: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    """The lists across providers leave out OpenRouter's copy of a model its maker's own API offers here.
+
+    ``/v1/models/openrouter`` still has them all, and they can still be requested.
+    """
+    # anthropic is listed even without a token, but can't be used then.
+    unusable = (claude_code.PROVIDER,) if await claude_code.config_error() else ()
+    return without_openrouter_duplicates(models, unusable=unusable)
+
+
 @app.get("/api/tags")
 async def ollama_tags(request: Request) -> dict:
-    models = request.app.state.provider_models
+    models = await _choices(request.app.state.provider_models)
     tags = []
     for provider, model_list in models.items():
         for m in model_list:
@@ -283,7 +303,7 @@ async def get_model(provider: str, model_id: str, request: Request) -> JSONRespo
     models = request.app.state.provider_models
     for m in models.get(provider, []):
         if m["id"] == model_id:
-            return JSONResponse(content={**m, "id": f"{provider}/{m['id']}", "owned_by": provider})
+            return JSONResponse(content=_prefixed(provider, m))
     return JSONResponse(
         status_code=404,
         content={"error": {"message": f"Model not found: {provider}/{model_id}"}},
@@ -315,12 +335,8 @@ async def list_all_models(
     after: str | None = None,
     refresh: bool = False,
 ) -> JSONResponse:
-    models = await _get_provider_models(request, refresh=refresh)
-    data = []
-    for provider, model_list in models.items():
-        for m in _filter_by_created(model_list, after):
-            entry = {**m, "id": f"{provider}/{m['id']}", "owned_by": provider}
-            data.append(entry)
+    models = await _choices(await _get_provider_models(request, refresh=refresh))
+    data = [_prefixed(provider, m) for provider, model_list in models.items() for m in _filter_by_created(model_list, after)]
     return JSONResponse(content={"object": "list", "data": data})
 
 
@@ -377,14 +393,8 @@ async def _provider_config_error(provider: str) -> str | None:
     """Return a config-error detail string if *provider* isn't usable, else None."""
     if provider == claude_code.PROVIDER:
         return await claude_code.config_error()
-    config = get_provider_config(provider)
-    if provider != "gemini" and not config.base_url:
-        return f"{provider.upper()}_BASE_URL is not set"
-    if not config.api_key:
-        if provider == "gemini":
-            return "GEMINI_API_KEY or GOOGLE_API_KEY is not set"
-        return f"{provider.upper()}_API_KEY is not set"
-    return None
+    missing = get_provider_config(provider).missing
+    return f"{missing} is not set" if missing else None
 
 
 async def _serve_cached_response(
@@ -1103,6 +1113,17 @@ async def chat_completions(request: Request, payload: ChatCompletionRequest):
         )
 
     config = get_provider_config(provider)
+    if not config.allows(upstream_model):
+        return await _trace_error_response(
+            request_id=request_id,
+            provider=provider,
+            model=upstream_model,
+            started=started,
+            trace_payload=trace_payload,
+            idempotency_key=idempotency_key,
+            http_status=status.HTTP_404_NOT_FOUND,
+            message=f"Model {upstream_model!r} is not in {provider.upper()}_MODELS",
+        )
 
     if provider == "gemini":
         return await _handle_gemini_request(
@@ -1266,6 +1287,17 @@ async def embeddings(request: Request, payload: EmbeddingRequest):
             error=config_error,
         )
     config = get_provider_config(provider)
+    if not config.allows(upstream_model):
+        return await _trace_error_response(
+            request_id=request_id,
+            provider=provider,
+            model=upstream_model,
+            started=started,
+            trace_payload=trace_payload,
+            idempotency_key=idempotency_key,
+            http_status=status.HTTP_404_NOT_FOUND,
+            message=f"Model {upstream_model!r} is not in {provider.upper()}_MODELS",
+        )
 
     # Normalize input to list of strings.
     raw_input = payload.input

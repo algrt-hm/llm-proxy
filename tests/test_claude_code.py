@@ -1512,12 +1512,25 @@ def test_anthropic_models_from_models_dev():
             }
         }
     }
-    models = models_module.anthropic_models(models_dev)
+    models = models_module.anthropic_models(models_dev, {"opus": "claude-opus-4-5"})
     ids = [m["id"] for m in models]
     assert ids[:2] == ["claude-opus-4-5", "claude-sonnet-5"]
     assert ids[2:] == list(models_module.CLAUDE_CODE_ALIASES)
     assert models[0]["status"] == "deprecated"
-    assert models_module.anthropic_models({})[0]["id"] == "default"
+    assert {m["id"]: m["resolves_to"] for m in models if "resolves_to" in m} == {"opus": "claude-opus-4-5", "opus[1m]": "claude-opus-4-5"}
+    assert models_module.anthropic_models({}, {})[0]["id"] == "default"
+
+
+@pytest.mark.asyncio
+async def test_resolve_aliases(cli_models, monkeypatch):
+    cli_models[:] = [{"value": "haiku", "resolvedModel": "claude-haiku-5-5"}, {"value": "custom"}]
+    assert await cc.resolve_aliases() == {"haiku": "claude-haiku-5-5"}
+
+    async def no_cli():
+        raise TimeoutError
+
+    monkeypatch.setattr(cc, "list_cli_models", no_cli)
+    assert await cc.resolve_aliases() == {}
 
 
 @pytest.mark.asyncio

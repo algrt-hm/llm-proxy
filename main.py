@@ -9,7 +9,7 @@ from yarl import URL
 import uvicorn
 
 from llmproxy.constants import PACKAGE_NAME
-from llmproxy.providers import PROVIDERS
+from llmproxy.providers import LOCAL, PROVIDERS
 
 BOOL_TRUE = {"1", "true", "yes", "y", "on"}
 RUN_ALT_POSTGRES_ENV = "LLM_PROXY_RUN_ALT_POSTGRES"
@@ -63,6 +63,9 @@ def _missing_provider_api_keys() -> list[str]:
         if provider == "anthropic":
             # Claude Code subscription token, saved from the dashboard (in the
             # database), with CLAUDE_CODE_OAUTH_TOKEN as an optional fallback.
+            continue
+        if provider == LOCAL:
+            # Optional, and needs an address rather than a key.
             continue
         if provider == "gemini":
             if _env_value("GEMINI_API_KEY") or _env_value("GOOGLE_API_KEY"):

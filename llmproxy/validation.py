@@ -160,8 +160,8 @@ async def validate_provider(
 
     config = get_provider_config(provider_name)
 
-    if not config.api_key:
-        return ProviderStatus(ok=False, detail="no API key configured")
+    if config.missing:
+        return ProviderStatus(ok=False, detail=f"no {config.missing} configured")
 
     # Gemini
     if provider_name == "gemini":

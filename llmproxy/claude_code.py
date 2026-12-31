@@ -35,6 +35,7 @@ from typing import Any, Literal
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
+    ClaudeSDKClient,
     CLINotFoundError,
     RateLimitEvent,
     RateLimitInfo,
@@ -95,6 +96,8 @@ TOKEN_CACHE_TTL_S = 15.0
 # directory (``<config dir>/cwd``) is one.
 DEFAULT_CONFIG_DIR = "~/.local/state/llmproxy/claude"
 DEFAULT_MAX_CONCURRENCY = 2
+# For the CLI to start and report its models.
+LIST_MODELS_TIMEOUT_S = 30.0
 # A rejected subscription window is retried only if it resets this soon.
 MAX_RATE_LIMIT_WAIT_S = 60.0
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
@@ -404,6 +407,34 @@ async def run_query(prompt: str, options: ClaudeAgentOptions) -> AsyncIterator[A
     async with contextlib.aclosing(query(prompt=prompt, options=options)) as messages:
         async for message in messages:
             yield message
+
+
+async def list_cli_models() -> list[dict[str, Any]]:
+    """The CLI's model picker. It comes with the start-up handshake: no prompt is sent, so no usage is spent."""
+    token = await get_token()
+    workdir = config_dir() / "cwd"
+    workdir.mkdir(parents=True, exist_ok=True)
+    options = ClaudeAgentOptions(
+        tools=[],
+        setting_sources=[],
+        cwd=str(workdir),
+        cli_path=cli_path(),
+        extra_args={"no-session-persistence": None},
+        # What "default" means can depend on the subscription.
+        env=build_env(token.value or ""),
+    )
+    async with asyncio.timeout(LIST_MODELS_TIMEOUT_S), ClaudeSDKClient(options) as client:
+        info = await client.get_server_info()
+    return (info or {}).get("models") or []
+
+
+async def resolve_aliases() -> dict[str, str]:
+    """Alias -> the model the installed CLI runs for it (``opus`` -> ``claude-opus-5-5``); empty if it can't say."""
+    try:
+        return {m["value"]: m["resolvedModel"] for m in await list_cli_models() if m.get("resolvedModel")}
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("Could not get the Claude Code model aliases: %s", str(exc) or type(exc).__name__)
+        return {}
 
 
 class _Concurrency:

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import pool from "@/lib/db";
 import { PROVIDER_COLORS } from "@/lib/constants";
-import { FREE_REST_UPSTREAMS, braveCost, estimateCost, getPricer } from "@/lib/pricing";
+import { FREE_UPSTREAMS, braveCost, estimateCost, getPricer } from "@/lib/pricing";
 import { parseJsonbLateral, requestEffort } from "@/lib/sql";
 import type { ModelGroupBy } from "@/lib/types";
 
@@ -208,7 +208,7 @@ export async function GET(request: NextRequest) {
         cost_source: "per_call" as const,
       };
     }
-    if (FREE_REST_UPSTREAMS.has(row.provider)) {
+    if (FREE_UPSTREAMS.has(row.provider)) {
       return { ...row, cost: 0, cost_source: "free" as const };
     }
     // Any other REST upstream: no price known.

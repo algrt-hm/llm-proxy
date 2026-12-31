@@ -8,6 +8,8 @@ from .constants import PACKAGE_NAME
 
 LOGGER = logging.getLogger(PACKAGE_NAME)
 
+# A self-hosted OpenAI-compatible server: no default address, and a key only if it wants one.
+LOCAL = "local"
 PROVIDERS = (
     "openai",
     "openrouter",
@@ -17,6 +19,7 @@ PROVIDERS = (
     "anthropic",
     "deepseek",
     "moonshot",
+    LOCAL,
 )
 DEFAULT_PROVIDER = getenv("LLM_PROXY_DEFAULT_PROVIDER", "openai").strip().lower()
 if DEFAULT_PROVIDER not in PROVIDERS:
@@ -46,6 +49,22 @@ class ProviderConfig(BaseModel):
     auth_header: str | None
     auth_prefix: str | None
     auth_query_param: str | None
+    # The only models that may be requested; None for no limit.
+    allowed_models: frozenset[str] | None = None
+
+    @property
+    def missing(self) -> str | None:
+        """The environment variable still to be set before the provider can be used, or None."""
+        if not self.base_url:
+            return f"{self.name.upper()}_BASE_URL"
+        if not self.api_key and self.name != LOCAL:
+            return "GEMINI_API_KEY or GOOGLE_API_KEY" if self.name == "gemini" else f"{self.name.upper()}_API_KEY"
+        if self.allowed_models is not None and not self.allowed_models:
+            return f"{self.name.upper()}_MODELS"
+        return None
+
+    def allows(self, model: str) -> bool:
+        return self.allowed_models is None or model in self.allowed_models
 
 
 def parse_model(model: str) -> tuple[str, str]:
@@ -78,6 +97,11 @@ def get_provider_config(name: str) -> ProviderConfig:
     auth_header = getenv(f"{key}_AUTH_HEADER", "Authorization")
     auth_prefix = getenv(f"{key}_AUTH_PREFIX", "Bearer")
     auth_query_param = getenv(f"{key}_AUTH_QUERY")
+    allowed_models = None
+    if name == LOCAL:
+        # Required, because requesting a model can make the server unload another to fit it.
+        listed = (m.strip().removeprefix(f"{LOCAL}/") for m in getenv("LOCAL_MODELS", "").split(","))
+        allowed_models = frozenset(m for m in listed if m)
     return ProviderConfig(
         name=name,
         api_key=api_key,
@@ -85,6 +109,7 @@ def get_provider_config(name: str) -> ProviderConfig:
         auth_header=auth_header,
         auth_prefix=auth_prefix,
         auth_query_param=auth_query_param,
+        allowed_models=allowed_models,
     )
 
 

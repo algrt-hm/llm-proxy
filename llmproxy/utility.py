@@ -7,7 +7,7 @@ LOGGER = logging.getLogger(PACKAGE_NAME)
 
 
 def _unconfigured(status: ProviderStatus) -> bool:
-    """True for "no API key configured" and anthropic's "no Claude Code OAuth token saved" details."""
+    """True for "no OPENAI_API_KEY configured" and anthropic's "no Claude Code OAuth token saved" details."""
     return not status.ok and status.detail.startswith("no ")
 
 

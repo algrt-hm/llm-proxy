@@ -485,3 +485,170 @@ async def test_periodic_refresh_loop_runs_when_due_and_skips_if_fresh(monkeypatc
 
     assert refresh_calls == 1
     assert sleep_calls == 3
+
+
+def test_openrouter_alias_resolves_to_its_target_and_keeps_the_variant():
+    target = {"slug": "z-ai/glm-5.3", "name": "Z.ai: GLM 5.3"}
+    parse = models_module._parse_openrouter_model
+    assert parse({"id": "~z-ai/glm-latest", "alias_target": target})["resolves_to"] == "z-ai/glm-5.3"
+    assert parse({"id": "~z-ai/glm-latest:free", "alias_target": target})["resolves_to"] == "z-ai/glm-5.3:free"
+    assert "resolves_to" not in parse({"id": "z-ai/glm-5.3"})
+    assert "resolves_to" not in parse({"id": "z-ai/glm-5.3", "alias_target": None})
+
+
+OPENROUTER_LIST = [
+    {"id": "anthropic/claude-opus-5.6"},
+    {"id": "anthropic/claude-opus-5.6:batch"},
+    {"id": "anthropic/claude-opus-4.1"},
+    {"id": "~anthropic/claude-opus-latest", "resolves_to": "anthropic/claude-opus-5.6"},
+    {"id": "deepseek/deepseek-v4-pro-0813"},
+    {"id": "deepseek/deepseek-v4.1-flash-1214"},
+    {"id": "deepseek/deepseek-v3.2"},
+    {"id": "moonshotai/kimi-k3"},
+    {"id": "moonshotai/kimi-k2.6"},
+    {"id": "google/gemini-3.8-flash"},
+    {"id": "openai/gpt-oss-120b"},
+    {"id": "~z-ai/glm-latest", "resolves_to": "z-ai/glm-5.4"},
+]
+DIRECT_LISTS = {
+    "anthropic": [{"id": "claude-opus-5-6"}, {"id": "opus", "resolves_to": "claude-opus-5-5"}],
+    "deepseek": [{"id": "deepseek-flash", "name": "DeepSeek-V4.1-Flash"}, {"id": "deepseek-v4-pro"}],
+    "moonshot": [{"id": "kimi-k3"}],
+    # Hosts it, but isn't its maker.
+    "cerebras": [{"id": "gpt-oss-120b"}],
+}
+
+
+def test_without_openrouter_duplicates():
+    models = {"openrouter": OPENROUTER_LIST, **DIRECT_LISTS}
+
+    def left(**kwargs) -> list[str]:
+        result = models_module.without_openrouter_duplicates(models, **kwargs)
+        assert {k: v for k, v in result.items() if k != "openrouter"} == DIRECT_LISTS
+        return [m["id"] for m in result["openrouter"]]
+
+    kept = [
+        "anthropic/claude-opus-4.1",
+        "deepseek/deepseek-v3.2",
+        "moonshotai/kimi-k2.6",
+        "google/gemini-3.8-flash",
+        "openai/gpt-oss-120b",
+        "~z-ai/glm-latest",
+    ]
+    assert left() == kept
+    assert len([i for i in left(unusable=("anthropic",)) if "anthropic/" in i]) == 4
+    assert models_module.without_openrouter_duplicates(DIRECT_LISTS) == DIRECT_LISTS
+    # Gemini's list, where ids start with "models/".
+    models["gemini"] = [{"id": "models/gemini-3.8-flash"}]
+    assert "google/gemini-3.8-flash" not in [m["id"] for m in models_module.without_openrouter_duplicates(models)["openrouter"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_error", [None, "no token"])
+async def test_listings_show_alias_targets_and_hide_duplicates(monkeypatch, token_error):
+    _setup_app_state(monkeypatch, {"openrouter": OPENROUTER_LIST, **DIRECT_LISTS}, datetime.now(UTC))
+
+    async def config_error():
+        return token_error
+
+    monkeypatch.setattr(app_module.claude_code, "config_error", config_error)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_module.app), base_url="http://testserver") as client:
+        everything = {m["id"]: m for m in (await client.get("/v1/models")).json()["data"]}
+        tags = [m["name"] for m in (await client.get("/api/tags")).json()["models"]]
+        openrouter = (await client.get("/v1/models/openrouter")).json()["data"]
+        hidden = await client.get("/v1/models/openrouter/~anthropic/claude-opus-latest")
+
+    assert list(everything) == tags
+    assert "openrouter/moonshotai/kimi-k3" not in everything
+    # Without a Claude Code token the direct models can't be used, so OpenRouter's stay.
+    assert ("openrouter/anthropic/claude-opus-5.6" in everything) == (token_error is not None)
+    # Prefixed like the ids, so the target can be requested.
+    assert everything["openrouter/~z-ai/glm-latest"]["resolves_to"] == "openrouter/z-ai/glm-5.4"
+    assert everything["anthropic/opus"]["resolves_to"] == "anthropic/claude-opus-5-5"
+    # The provider's own list is complete, with ids as that provider gives them.
+    assert openrouter == OPENROUTER_LIST
+    assert hidden.json()["resolves_to"] == "openrouter/anthropic/claude-opus-5.6"
+
+
+@pytest.fixture
+def local_server(monkeypatch):
+    """An open server on the network, with one model and one alias allowed."""
+    for var in ("LOCAL_API_KEY", "LOCAL_AUTH_HEADER", "LOCAL_AUTH_PREFIX", "LOCAL_AUTH_QUERY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LOCAL_BASE_URL", "http://gpu-box:8080/v1")
+    monkeypatch.setenv("LOCAL_MODELS", "glm-5.3-flash, local/plain")
+    get_provider_config.cache_clear()
+    yield
+    get_provider_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_local_models_and_aliases_need_no_key(local_server):
+    items = [
+        {
+            "id": "llm_glm-5.3-flash-pp",
+            "name": "GLM-5.3 Flash",
+            "context_length": 262144,
+            "meta": {"llamaswap": {"aliases": ["glm-5.3-flash"]}},
+        },
+        {"id": "embed_bge-m3", "meta": {"llamaswap": {}}},
+        {"id": "plain"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://gpu-box:8080/v1/models"
+        assert "authorization" not in request.headers
+        return httpx.Response(200, json={"data": items})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        models = await models_module.fetch_models("local", client)
+
+    assert models == [
+        {
+            "id": "glm-5.3-flash",
+            "object": "model",
+            "name": "GLM-5.3 Flash",
+            "context_length": 262144,
+            "resolves_to": "llm_glm-5.3-flash-pp",
+        },
+        {"id": "plain", "object": "model"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), [("chat/completions", {"messages": [{"role": "user", "content": "hi"}]}), ("embeddings", {"input": "hi"})])
+async def test_only_allowed_local_models_reach_the_server(monkeypatch, local_server, path, body):
+    """Any request for another model could make the server unload the one in use."""
+    sent = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["model"])
+        return httpx.Response(200, json={"object": "list" if path == "embeddings" else "chat.completion", "data": [], "choices": []})
+
+    async def no_trace(**kwargs):  # noqa: ARG001
+        return None
+
+    monkeypatch.setattr(app_module, "record_trace", no_trace)
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as upstream_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_module.app), base_url="http://testserver") as client,
+    ):
+        monkeypatch.setattr(app_module.app.state, "http_client", upstream_client, raising=False)
+        for model, expected in (("embed_bge-m3", 404), ("llm_glm-5.3-flash-pp", 404), ("GLM-5.3-flash", 404), ("glm-5.3-flash", 200)):
+            response = await client.post(f"/v1/{path}", json={"model": f"local/{model}", "cache": False, **body})
+            assert response.status_code == expected, response.text
+    assert sent == ["glm-5.3-flash"]
+
+
+@pytest.mark.asyncio
+async def test_provider_config_error_names_the_missing_variable(monkeypatch, local_server):
+    assert await app_module._provider_config_error("local") is None
+    monkeypatch.setenv("LOCAL_MODELS", " , ")
+    get_provider_config.cache_clear()
+    assert await app_module._provider_config_error("local") == "LOCAL_MODELS is not set"
+    for var in ("LOCAL_BASE_URL", "MOONSHOT_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    get_provider_config.cache_clear()
+    assert await app_module._provider_config_error("local") == "LOCAL_BASE_URL is not set"
+    assert await app_module._provider_config_error("moonshot") == "MOONSHOT_API_KEY is not set"
+    assert await app_module._provider_config_error("gemini") == "GEMINI_API_KEY or GOOGLE_API_KEY is not set"

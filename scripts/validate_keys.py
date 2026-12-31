@@ -10,7 +10,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from llmproxy.providers import PROVIDERS, get_provider_config  # noqa: E402
+from llmproxy.providers import LOCAL, PROVIDERS, get_provider_config  # noqa: E402
 from llmproxy.validation import (  # noqa: E402
     VALIDATION_TIMEOUT_S,
     validate_provider,
@@ -44,6 +44,8 @@ def _should_test_provider(name: str) -> bool:
         return True
     if name == "gemini":
         return bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+    if name == LOCAL:
+        return bool(os.getenv("LOCAL_BASE_URL") and os.getenv("LOCAL_MODELS"))
     return bool(os.getenv(f"{name.upper()}_API_KEY"))
 
 
@@ -61,13 +63,14 @@ async def _run() -> int:
                 continue
 
             if not _should_test_provider(provider):
-                print(f"[SKIP] {provider}: missing {provider.upper()}_API_KEY locally (set LLM_PROXY_TEST_FORCE_ALL=1 to test anyway)")
+                variable = "LOCAL_BASE_URL or LOCAL_MODELS" if provider == LOCAL else f"{provider.upper()}_API_KEY"
+                print(f"[SKIP] {provider}: missing {variable} locally (set LLM_PROXY_TEST_FORCE_ALL=1 to test anyway)")
                 skipped += 1
                 continue
 
             config = get_provider_config(provider)
-            if provider != "anthropic" and not config.api_key:
-                print(f"[SKIP] {provider}: no configured API key after provider config lookup")
+            if provider != "anthropic" and config.missing:
+                print(f"[SKIP] {provider}: no {config.missing} after provider config lookup")
                 skipped += 1
                 continue
 
