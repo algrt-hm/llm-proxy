@@ -25,6 +25,16 @@ class EmbeddingRequest(BaseModel):
     input: str | list[str]
 
 
+class SystemOneRequest(BaseModel):
+    """Typed questions about a document, for a decision model (TypeSafe's System One API)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str = ""
+    state: Any | None = None
+    questions: dict[str, Any]
+
+
 class OllamaShowRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 

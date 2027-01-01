@@ -616,7 +616,14 @@ async def test_local_models_and_aliases_need_no_key(local_server):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("path", "body"), [("chat/completions", {"messages": [{"role": "user", "content": "hi"}]}), ("embeddings", {"input": "hi"})])
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("embeddings", {"input": "hi"}),
+        ("systemone", {"state": "hi", "questions": {"q": {"type": "noul"}}}),
+    ],
+)
 async def test_only_allowed_local_models_reach_the_server(monkeypatch, local_server, path, body):
     """Any request for another model could make the server unload the one in use."""
     sent = []
@@ -638,6 +645,35 @@ async def test_only_allowed_local_models_reach_the_server(monkeypatch, local_ser
             response = await client.post(f"/v1/{path}", json={"model": f"local/{model}", "cache": False, **body})
             assert response.status_code == expected, response.text
     assert sent == ["glm-5.3-flash"]
+
+
+@pytest.mark.asyncio
+async def test_systemone_forwards_the_questions_and_records_tokens(monkeypatch, local_server):
+    body = {"state": {"order": 1182}, "questions": {"urgent": {"type": "noul", "instructions": "Reply today?"}}}
+    answer = {"model": "plain", "answers": {"urgent": {"type": "noul", "noul": 0.75}}, "usage": {"input_tokens": 82, "output_tokens": 0}}
+    traces, sent = [], []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append((str(request.url), json.loads(request.content)))
+        return httpx.Response(200, json=answer)
+
+    async def record(**kwargs):
+        traces.append(kwargs)
+
+    monkeypatch.setattr(app_module, "record_trace", record)
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as upstream_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_module.app), base_url="http://testserver") as client,
+    ):
+        monkeypatch.setattr(app_module.app.state, "http_client", upstream_client, raising=False)
+        response = await client.post("/v1/systemone", json={"model": "local/plain", "cache": False, **body})
+        other_provider = await client.post("/v1/systemone", json={"model": "openai/gpt-5-nano", **body})
+
+    assert (response.status_code, response.json()) == (200, answer)
+    assert sent == [("http://gpu-box:8080/v1/systemone", {"model": "plain", **body})]
+    assert (traces[0]["tok_in"], traces[0]["tok_out"]) == (82, 0)
+    assert other_provider.status_code == 400
+    assert traces[1]["status_code"] == 400
 
 
 @pytest.mark.asyncio

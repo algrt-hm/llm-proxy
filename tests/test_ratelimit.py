@@ -9,6 +9,7 @@ from llmproxy.ratelimit import (
     RPM,
     TPM,
     WINDOW,
+    CerebrasRateLimiter,
     GeminiRateLimiter,
     OpenAIRateLimiter,
     RateLimiter,
@@ -374,6 +375,20 @@ def test_openai_limiter_pro_variants_not_shadowed_by_base_model():
     assert lim._limits_for("gpt-5.5-pro-2026-04-23") == (1_000, 1_000_000)
 
 
+def test_cerebras_limiter_inkling_limit_and_fallback():
+    """inkling-2-small gets its own tight TPM limit; other Cerebras models use the default."""
+    lim = CerebrasRateLimiter()
+    assert lim._limits_for("inkling-2-small") == (750, 105_000)
+    assert lim._limits_for("qwen-3.8-27b") == (750, 1_000_000)
+
+
+def test_rate_limiter_for_cerebras():
+    """_rate_limiter_for routes cerebras to cerebras_rate_limiter."""
+    from llmproxy.app import _rate_limiter_for, cerebras_rate_limiter
+
+    assert _rate_limiter_for("cerebras") is cerebras_rate_limiter
+
+
 @pytest.mark.asyncio
 async def test_per_model_tpm_blocking():
     """Per-model TPM limit blocks when budget is exhausted."""
@@ -422,7 +437,39 @@ def test_estimate_tokens_empty():
     assert estimate_tokens({"messages": []}) == 1
 
 
+def test_estimate_tokens_counts_tools_and_tool_calls():
+    """Tool definitions and replayed tool calls are prompt tokens too."""
+    call = {"id": "c1", "type": "function", "function": {"name": "mca", "arguments": "x" * 400}}
+    payload = {
+        "messages": [{"role": "assistant", "content": None, "tool_calls": [call]}],
+        "tools": [{"type": "function", "function": {"name": "mca", "description": "y" * 800}}],
+    }
+    assert 300 <= estimate_tokens(payload) <= 360
+
+
 # --- Estimated tokens in acquire ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("estimate", [1000, 5000])
+async def test_acquire_oversized_request_waits_for_window_to_clear(estimate):
+    """A request at or over the whole TPM limit waits for every token to expire, not none."""
+    lim = RateLimiter("test", default_rpm=10_000, default_tpm=1000)
+    window = lim._get_window("m")
+    now = time.monotonic()
+    window.append([now - WINDOW + 0.05, 400])
+    window.append([now - WINDOW + 0.15, 400])
+    window.append([now, 0])  # holds no tokens, so not worth waiting for
+
+    start = time.monotonic()
+    await lim.acquire("m", estimated_tokens=estimate)
+    assert 0.1 <= time.monotonic() - start < 5
+
+
+@pytest.mark.asyncio
+async def test_acquire_oversized_request_passes_when_window_empty():
+    lim = RateLimiter("test", default_rpm=10_000, default_tpm=1000)
+    await asyncio.wait_for(lim.acquire("m", estimated_tokens=5000), timeout=1)
 
 
 @pytest.mark.asyncio

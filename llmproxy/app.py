@@ -42,17 +42,19 @@ from .openai import (
 )
 from .models import CACHE_MAX_AGE, get_or_fetch_models, refresh_provider_models, without_openrouter_duplicates
 from .providers import (
+    LOCAL,
     PROVIDERS,
     build_auth,
     build_chat_url,
     build_embeddings_url,
+    build_systemone_url,
     get_provider_config,
     parse_model,
 )
 from .rest import log_rest_upstreams, rest_status
 from .rest import router as rest_router
 from .speed import router as speed_router
-from .ratelimit import GeminiRateLimiter, OpenAIRateLimiter, RateLimiter, estimate_tokens
+from .ratelimit import CerebrasRateLimiter, GeminiRateLimiter, OpenAIRateLimiter, RateLimiter, estimate_tokens
 from .tokens import warm_in_background as warm_tokenizer
 from .retry import (
     MAX_RETRIES,
@@ -61,7 +63,7 @@ from .retry import (
     parse_gemini_retry_after,
     parse_retry_after,
 )
-from .schemas import ChatCompletionRequest, EmbeddingRequest, OllamaShowRequest
+from .schemas import ChatCompletionRequest, EmbeddingRequest, OllamaShowRequest, SystemOneRequest
 from .tracing import (
     _build_cache_key,
     lookup_idempotency,
@@ -89,6 +91,7 @@ LOGGER = logging.getLogger(PACKAGE_NAME)
 
 gemini_rate_limiter = GeminiRateLimiter()
 openai_rate_limiter = OpenAIRateLimiter()
+cerebras_rate_limiter = CerebrasRateLimiter()
 
 
 async def _refresh_models(
@@ -499,6 +502,8 @@ def _rate_limiter_for(provider: str) -> RateLimiter | None:
     """Return the client-side rate limiter for *provider*, if it has one."""
     if provider == "openai":
         return openai_rate_limiter
+    if provider == "cerebras":
+        return cerebras_rate_limiter
     return None
 
 
@@ -635,15 +640,19 @@ async def _proxy_http_request(
     else:
         response_payload = {"raw": response.text}
 
+    usage = response_payload.get("usage") if isinstance(response_payload, dict) else None
+    if not isinstance(usage, dict):
+        usage = {}
     if slot is not None:
-        prompt_tokens = 0
-        if isinstance(response_payload, dict):
-            usage = response_payload.get("usage")
-            if isinstance(usage, dict):
-                prompt_tokens = usage.get("prompt_tokens", 0)
         limiter = _rate_limiter_for(provider)
         if limiter is not None:
-            limiter.record(slot, prompt_tokens)
+            limiter.record(slot, usage.get("prompt_tokens", 0))
+
+    # The stats read prompt_tokens/completion_tokens from the stored usage and
+    # fall back to these columns: a decision model reports input/output_tokens.
+    token_counts = {}
+    if "prompt_tokens" not in usage:
+        token_counts = {"tok_in": usage.get("input_tokens"), "tok_out": usage.get("output_tokens")}
 
     await record_trace(
         request_id=request_id,
@@ -654,6 +663,7 @@ async def _proxy_http_request(
         request_payload=payload,
         response_payload=response_payload,
         idempotency_key=idempotency_key,
+        **token_counts,
     )
 
     resp_headers = _filter_response_headers(response.headers, include_content_encoding=False)
@@ -1380,4 +1390,73 @@ async def embeddings(request: Request, payload: EmbeddingRequest):
         request_id=request_id,
         started=started,
         idempotency_key=idempotency_key,
+    )
+
+
+@app.post("/v1/systemone")
+async def systemone(request: Request, payload: SystemOneRequest):
+    """Typed questions about a document, answered by a decision model on the local server.
+
+    It returns probabilities for the given options instead of text, so there is
+    nothing to stream. The same request always gets the same answer, so the
+    response cache covers retries and Idempotency-Key is not used.
+    """
+    request_id = str(uuid.uuid4())
+    started = time.perf_counter()
+    trace_payload = payload.model_dump(exclude_unset=True)
+    cache_value = trace_payload.pop("cache", True)
+    provider, upstream_model = parse_model(payload.model)
+    trace_payload["model"] = upstream_model
+
+    async def fail(http_status: int, message: str, error: str | None = None) -> JSONResponse:
+        return await _trace_error_response(
+            request_id=request_id,
+            provider=provider,
+            model=upstream_model,
+            started=started,
+            trace_payload=trace_payload,
+            idempotency_key=None,
+            http_status=http_status,
+            message=message,
+            error=error,
+        )
+
+    try:
+        cache_enabled = _is_cache_enabled(cache_value)
+    except ValueError as exception:
+        return await fail(status.HTTP_400_BAD_REQUEST, str(exception))
+
+    if provider != LOCAL:
+        return await fail(status.HTTP_400_BAD_REQUEST, f"/v1/systemone only serves {LOCAL}/ models, not {provider}/{upstream_model}")
+    config_error = await _provider_config_error(provider)
+    if config_error:
+        return await fail(status.HTTP_503_SERVICE_UNAVAILABLE, f"Provider {provider!r} is not configured", config_error)
+    config = get_provider_config(provider)
+    if not config.allows(upstream_model):
+        return await fail(status.HTTP_404_NOT_FOUND, f"Model {upstream_model!r} is not in {provider.upper()}_MODELS")
+
+    if cache_enabled:
+        served = await _serve_cached_response(
+            await lookup_response_cache(provider=provider, model=upstream_model, request_payload=trace_payload),
+            provider=provider,
+            model=upstream_model,
+            cache_type="response",
+            want_list=False,
+            trace_payload=trace_payload,
+        )
+        if served is not None:
+            return served
+
+    auth_headers, auth_params = build_auth(config)
+    return await _proxy_http_request(
+        client=request.app.state.http_client,
+        url=build_systemone_url(config.base_url),
+        headers={"Content-Type": "application/json", **auth_headers},
+        params=auth_params,
+        payload=trace_payload,
+        provider=provider,
+        upstream_model=upstream_model,
+        request_id=request_id,
+        started=started,
+        idempotency_key=None,
     )

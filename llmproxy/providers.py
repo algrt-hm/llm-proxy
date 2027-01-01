@@ -144,3 +144,7 @@ def build_embeddings_url(base_url: str) -> str:
     if trimmed.endswith("/chat/completions"):
         trimmed = trimmed[: -len("/chat/completions")]
     return f"{trimmed}/embeddings"
+
+
+def build_systemone_url(base_url: str) -> str:
+    return f"{base_url.rstrip('/')}/systemone"

@@ -18,6 +18,7 @@ help:
 	@echo "  lint               Run ruff checks without applying fixes"
 	@echo "  test               Run unit tests"
 	@echo "  stop               Kill running llm-proxy instance"
+	@echo "  models             List available models from the running proxy (LLM_PROXY_URL)"
 	@echo "  stats-sqlite       Show trace and cache hit statistics (SQLite)"
 	@echo "  stats-postgres     Show trace/cache stats from Postgres (LLM_PROXY_DATABASE_URL)"
 	@echo "  install-web        Install frontend dependencies (npm)"
@@ -63,6 +64,9 @@ ping-providers-all:
 
 stop:
 	@sh scripts/stop.sh
+
+models:
+	@curl -sfS "$${LLM_PROXY_URL:-http://localhost:6969/v1}/models" | jq
 
 validate-keys:
 	uv run python scripts/validate_keys.py
