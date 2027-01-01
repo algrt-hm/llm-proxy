@@ -255,16 +255,44 @@ the latter, set `MOONSHOT_BASE_URL=https://api.moonshot.cn/v1`.
 
 ```bash
 LOCAL_BASE_URL=http://gpu-box:8080/v1
-LOCAL_MODELS=glm-5.3-flash
+LOCAL_MODELS=glm-5.3-flash,kev-4b
 ```
 
 - **Only the models in `LOCAL_MODELS`** (comma-separated, exact names) can be requested or are listed; any other gets a 404 without reaching the server. This is because llama-swap loads a model when it is first requested, and may unload another to make room.
 - **No key needed.** Set `LOCAL_API_KEY` (and `LOCAL_AUTH_HEADER` etc.) only if the server asks for one. Without both variables above, `local/` requests get a 503.
 - **Chat and embeddings** are passed through unchanged, so streaming, tools and `reasoning_effort` work if the server supports them.
 - **Aliases:** llama-swap's work too, listed with the model they stand for in `resolves_to` (`local/glm-5.3-flash` → `local/llm_glm-5.3-flash-pp`). That model needs its own entry in `LOCAL_MODELS` to be requested by its full name.
+- **Decision models** such as `kev-4b` answer on `POST /v1/systemone` instead of chat (see below).
 - The trace viewer shows its cost as $0.
 
 After changing either, restart the proxy and call `/v1/models?refresh=true` once, as the model list may be cached.
+
+### Decision models (`/v1/systemone`)
+
+[Kev-4B](https://huggingface.co/jaredpalmer/kev-4b) reads a document (`state`) and answers typed questions about it with probabilities, without generating text. Use it to classify, route or check things where you want to act on the confidence:
+
+```bash
+curl http://localhost:6969/v1/systemone -H 'Content-Type: application/json' -d '{
+  "model": "local/kev-4b",
+  "state": "I was charged twice for order 1182. Please refund one of the charges.",
+  "questions": {
+    "team": {"type": "choice", "instructions": "Which team should handle this?",
+             "criteria": {"billing": "Charges and refunds", "shipping": "Deliveries", "returns": "Exchanges"}},
+    "urgent": {"type": "noul", "instructions": "Does this need a reply today?"}
+  }
+}'
+```
+
+```json
+{"answers": {"team": {"type": "choice", "choice": "billing", "probabilities": {"billing": 0.95, "shipping": 0.02, "returns": 0.03}, "confidence": 0.92},
+             "urgent": {"type": "noul", "noul": 0.75}},
+ "usage": {"input_tokens": 82, "output_tokens": 0}}
+```
+
+- **Question types:** `choice` (named options), `score` (`criteria` is a list of levels, lowest first) and `noul` (the probability of yes).
+- The request and response are passed through unchanged, in the format of TypeSafe's System One API as [llama-server implements it](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
+- Only `local/` models in `LOCAL_MODELS` are served; any other provider gets a 400.
+- Answers are cached like chat responses (`cache: false` to bypass). There is no streaming, and `Idempotency-Key` is ignored.
 
 ## Provider balances
 
@@ -445,7 +473,7 @@ Per-upstream settings (`<NAME>` is the upper-cased name):
 
 ## Response caching
 
-- Non-streaming `POST /v1/chat/completions` and `POST /v1/embeddings` requests are cached by `(provider, model, request payload)` using the `traces` table.
+- Non-streaming `POST /v1/chat/completions`, `POST /v1/embeddings` and `POST /v1/systemone` requests are cached by `(provider, model, request payload)` using the `traces` table.
 - Embeddings are always eligible for caching (never streaming) and benefit especially since they are deterministic.
 - Cache lookups are enabled by default.
 - Disable cache lookup for a specific request with `cache: false` in the request body.
