@@ -52,7 +52,7 @@ from .providers import (
 from .rest import log_rest_upstreams, rest_status
 from .rest import router as rest_router
 from .speed import router as speed_router
-from .ratelimit import GeminiRateLimiter, OpenAIRateLimiter, RateLimiter, estimate_tokens
+from .ratelimit import CerebrasRateLimiter, GeminiRateLimiter, OpenAIRateLimiter, RateLimiter, estimate_tokens
 from .tokens import warm_in_background as warm_tokenizer
 from .retry import (
     MAX_RETRIES,
@@ -89,6 +89,7 @@ LOGGER = logging.getLogger(PACKAGE_NAME)
 
 gemini_rate_limiter = GeminiRateLimiter()
 openai_rate_limiter = OpenAIRateLimiter()
+cerebras_rate_limiter = CerebrasRateLimiter()
 
 
 async def _refresh_models(
@@ -499,6 +500,8 @@ def _rate_limiter_for(provider: str) -> RateLimiter | None:
     """Return the client-side rate limiter for *provider*, if it has one."""
     if provider == "openai":
         return openai_rate_limiter
+    if provider == "cerebras":
+        return cerebras_rate_limiter
     return None
 
 

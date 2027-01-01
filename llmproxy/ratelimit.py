@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import time
 from collections import deque
@@ -45,6 +46,19 @@ OPENAI_MODEL_LIMITS: dict[str, tuple[int, int]] = {
     "gpt-4o-realtime-preview": (5_000, 800_000),
     "text-embedding-3-small": (5_000, 5_000_000),
     "text-embedding-3-large": (5_000, 5_000_000),
+}
+
+
+# Cerebras per-model rate limits (rpm, tpm).
+# Read from the account's x-ratelimit-limit-* response headers on 2027-01-01:
+# inkling-2-small reports 750 RPM / 150,000 TPM, but 4 turns (~96k prompt tokens)
+# followed by a ~26k turn tripped 429.  Cerebras reserves a request's expected
+# output from the quota before running it: max_completion_tokens, or ~16K when
+# that is unset (inference-docs.cerebras.ai/support/rate-limits).  This limiter
+# counts prompt tokens only, and estimate_tokens runs a little low, so 105,000
+# leaves room under 150k for both.
+CEREBRAS_MODEL_LIMITS: dict[str, tuple[int, int]] = {
+    "inkling-2-small": (750, 105_000),
 }
 
 
@@ -187,10 +201,15 @@ class RateLimiter:
                 if tpm + estimated_tokens >= tpm_limit:
                     # Walk entries to find when enough tokens expire
                     remaining = tpm + estimated_tokens - tpm_limit
+                    # A request at or over the whole limit never brings
+                    # `remaining` below 0: it waits for the last slot holding
+                    # tokens to expire, then goes out alone.
                     for s in window:
+                        if not s[1]:
+                            continue
                         remaining -= int(s[1])
+                        sleep_time = max(sleep_time, s[0] - (now - WINDOW))
                         if remaining < 0:
-                            sleep_time = max(sleep_time, s[0] - (now - WINDOW))
                             break
 
                 if sleep_time <= 0:
@@ -233,14 +252,32 @@ class OpenAIRateLimiter(RateLimiter):
         )
 
 
-def estimate_tokens(payload: dict) -> int:
-    """Rough token estimate from message content (~4 chars per token).
+class CerebrasRateLimiter(RateLimiter):
+    def __init__(self) -> None:
+        super().__init__(
+            "Cerebras",
+            default_rpm=750,
+            default_tpm=1_000_000,
+            model_limits=CEREBRAS_MODEL_LIMITS,
+        )
 
-    Good enough for pre-checking TPM budgets in the rate limiter so
-    concurrent requests don't all bypass the limit simultaneously.
+
+def estimate_tokens(payload: dict) -> int:
+    """Rough token estimate from the prompt (~4 chars per token).
+
+    Counts message text, the tool calls replayed in assistant messages and the
+    tool definitions, all of which the provider bills as prompt tokens.  Good
+    enough for pre-checking TPM budgets in the rate limiter so concurrent
+    requests don't all bypass the limit simultaneously.
     """
     total_chars = 0
+    for key in ("tools", "functions"):
+        if payload.get(key):
+            total_chars += len(json.dumps(payload[key], ensure_ascii=False))
     for msg in payload.get("messages", []):
+        for key in ("tool_calls", "function_call"):
+            if msg.get(key):
+                total_chars += len(json.dumps(msg[key], ensure_ascii=False))
         content = msg.get("content", "")
         if isinstance(content, str):
             total_chars += len(content)
