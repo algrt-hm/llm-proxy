@@ -30,3 +30,4 @@ llm-proxy-alt.log
 # Next.js frontend
 web/node_modules/
 web/.next/
+web/.search-index/

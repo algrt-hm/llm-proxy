@@ -25,6 +25,16 @@ export interface PaginatedResponse<T> {
   offset: number;
 }
 
+export interface TraceSearchItem extends TraceListItem {
+  /** The best matching passage, its matches between MATCH_START and MATCH_END (search-markers.ts) */
+  snippet: string;
+}
+
+export interface TraceSearchResponse extends PaginatedResponse<TraceSearchItem> {
+  /** Progress while the search index is catching up, so traces may be missing from the results; null once complete */
+  indexing: { indexed: number; total: number } | null;
+}
+
 export interface ProviderModels {
   providers: Record<string, string[]>;
 }

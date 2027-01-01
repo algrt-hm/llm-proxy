@@ -14,6 +14,7 @@ import type {
   StatsResponse,
   TraceDetail,
   TraceListItem,
+  TraceSearchResponse,
 } from "./types";
 
 const BASE = "/api/traces";
@@ -95,6 +96,27 @@ export async function fetchTraces(params: {
   const res = await fetch(`${BASE}${qs(params)}`);
   if (!res.ok) return { items: [], total: 0, limit: 0, offset: 0 };
   return res.json();
+}
+
+/** Traces matching *q*, best first, or `{ error }` with the server's message; rejects on a network failure or when *signal* aborts. */
+export async function searchTraces(
+  params: {
+    q: string;
+    limit?: number;
+    offset?: number;
+    provider?: string;
+    model?: string;
+    status_filter?: string;
+    since?: string;
+    until?: string;
+    exclude_embeddings?: string;
+  },
+  signal?: AbortSignal
+): Promise<TraceSearchResponse | { error: string }> {
+  const res = await fetch(`${BASE}/search${qs(params)}`, { cache: "no-store", signal });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || body === null) return { error: body?.error ?? `Request failed (${res.status})` };
+  return body;
 }
 
 export async function fetchTrace(id: number): Promise<TraceDetail> {
