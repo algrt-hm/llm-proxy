@@ -169,9 +169,15 @@ lint-web:
 # nvm, which isn't on a non-interactive PATH. The build needs the database URL.
 # The proxy runs at low priority, so the web build waits until it is up (for at
 # most about 5 minutes) and then runs at low priority too.
+# The viewer needs Node 24 (trace search uses its built-in SQLite), whatever
+# nvm's default is; pm2 runs the viewer on the Node its entry was created with.
+USE_NODE_24 = . "$${NVM_DIR:-$$HOME/.nvm}/nvm.sh"; nvm use 24 >/dev/null
+
 deploy:
 	@if [ -z "$$LLM_PROXY_DATABASE_URL" ]; then echo "LLM_PROXY_DATABASE_URL is not set"; exit 1; fi
 	@command -v pm2 >/dev/null 2>&1 || { echo "pm2 is not on PATH (load nvm first)"; exit 1; }
+	@[ -s "$${NVM_DIR:-$$HOME/.nvm}/nvm.sh" ] || { echo "nvm is not installed"; exit 1; }
+	@$(USE_NODE_24) || { echo "Node 24 is not installed: run nvm install 24"; exit 1; }
 	git pull --ff-only
 	uv sync
 	systemctl --user restart llm-proxy
@@ -181,5 +187,5 @@ deploy:
 		if [ "$$n" -ge 150 ]; then echo "The proxy did not come up: see journalctl --user -u llm-proxy"; exit 1; fi; \
 		sleep 2; \
 	done
-	cd web && nice -n19 npm ci && nice -n19 npm run build
+	$(USE_NODE_24) && cd web && nice -n19 npm ci && nice -n19 npm run build
 	pm2 restart llm-proxy-web
