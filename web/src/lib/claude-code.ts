@@ -1,4 +1,4 @@
-import type { ClaudeCodeStatus, ClaudeCodeStatusline, ClaudeCodeTokenBucket } from "./types";
+import type { ClaudeCodePreviousWeek, ClaudeCodeStatus, ClaudeCodeStatusline, ClaudeCodeTokenBucket } from "./types";
 
 export const WINDOW_LABELS: Record<string, string> = {
   five_hour: "5-hour window",
@@ -22,6 +22,10 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 // Within ±5 percentage points of elapsed time counts as on pace.
 const PACE_BAND = 0.05;
+
+// Readings are whole percents, so below this they say too little about how many
+// tokens make up 1% (same threshold as the proxy's _MIN_CALIBRATION_UTILIZATION).
+export const MIN_CALIBRATION_UTILIZATION = 0.02;
 
 // Live proxy RateLimitEvent and statusLine hook readings match to the second,
 // but a small tolerance keeps same-window merging resilient to rounding drift.
@@ -63,8 +67,12 @@ export interface TokenIntensity {
   minutesToday: number;
   todayTokPerMin: number;
   tokensInWindow: number;
-  /** Empirical non-cached tokens per 1% of window quota, or null until calibrated (>= 2% used & > 0 tokens). */
+  /** The window's current utilization (0..1), or null when unknown. */
+  utilization: number | null;
+  /** Non-cached tokens per 1% of quota: from this window once >= 2% is used, else from the previous week, else null. */
   tokPerPct: number | null;
+  /** The previous week, when tokPerPct comes from it. */
+  calibratedFrom: ClaudeCodePreviousWeek | null;
   /** Implied tok/min for even pro-rata pace across the full window. */
   evenTokPerMin: number | null;
   /** Implied tok/min from now until reset to reach 100% (null when < 1h remains or uncalibrated). */
@@ -85,7 +93,8 @@ export function computeTokenIntensity(
   buckets: ClaudeCodeTokenBucket[],
   w: MergedWindow | null,
   now: number = Date.now(),
-  todayStartMs: number = localMidnightMs(now)
+  todayStartMs: number = localMidnightMs(now),
+  previousWeek: ClaudeCodePreviousWeek | null = null
 ): TokenIntensity | null {
   if (!buckets || buckets.length === 0) return null;
 
@@ -101,6 +110,7 @@ export function computeTokenIntensity(
 
   let tokensInWindow = 0;
   let tokPerPct: number | null = null;
+  let calibratedFrom: ClaudeCodePreviousWeek | null = null;
   let evenTokPerMin: number | null = null;
   let targetTokPerMin: number | null = null;
 
@@ -116,9 +126,20 @@ export function computeTokenIntensity(
           tokensInWindow += Math.max(0, b.tok_in) + Math.max(0, b.tok_out);
         }
       }
-      if (tokensInWindow > 0 && w.utilization !== null && w.utilization >= 0.02) {
-        const usedPct = Math.min(100, w.utilization * 100);
-        tokPerPct = tokensInWindow / usedPct;
+      const usedPct = w.utilization !== null ? Math.min(100, w.utilization * 100) : null;
+      if (usedPct !== null && w.utilization! >= MIN_CALIBRATION_UTILIZATION) {
+        if (tokensInWindow > 0) tokPerPct = tokensInWindow / usedPct;
+      } else if (
+        usedPct !== null &&
+        w.name === "seven_day" &&
+        previousWeek &&
+        previousWeek.tokens > 0 &&
+        previousWeek.utilization >= MIN_CALIBRATION_UTILIZATION
+      ) {
+        tokPerPct = previousWeek.tokens / Math.min(100, previousWeek.utilization * 100);
+        calibratedFrom = previousWeek;
+      }
+      if (usedPct !== null && tokPerPct !== null) {
         evenTokPerMin = (tokPerPct * 100) / (durationMs / 60_000);
         const remainingMin = remainingMs / 60_000;
         if (remainingMin >= 60) {
@@ -134,7 +155,9 @@ export function computeTokenIntensity(
     minutesToday,
     todayTokPerMin,
     tokensInWindow,
+    utilization: w?.utilization ?? null,
     tokPerPct,
+    calibratedFrom,
     evenTokPerMin,
     targetTokPerMin,
     targetMultiplierVsToday: todayTokPerMin > 0 && targetTokPerMin !== null ? targetTokPerMin / todayTokPerMin : null,
@@ -167,7 +190,12 @@ export function formatTokenIntensityLine(ti: TokenIntensity): string {
     const mult = ti.evenMultiplierVsToday !== null ? ` (${formatMultiplier(ti.evenMultiplierVsToday)})` : "";
     parts.push(`~${formatCompactTok(ti.evenTokPerMin)} tok/min even pace${mult}`);
   } else if (ti.tokPerPct === null && ti.tokensInWindow > 0) {
-    parts.push("calibrating intensity target…");
+    const used = ti.utilization !== null ? ` (now ${Math.round(ti.utilization * 100)}%)` : "";
+    parts.push(`target shown once ${MIN_CALIBRATION_UTILIZATION * 100}% of the week is used${used}`);
+  }
+  if (ti.calibratedFrom) {
+    const ended = new Date(ti.calibratedFrom.resets_at).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+    parts.push(`estimated from the week to ${ended}`);
   }
   return parts.join(" · ");
 }

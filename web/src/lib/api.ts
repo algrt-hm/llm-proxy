@@ -10,6 +10,7 @@ import type {
   ModelGroupBy,
   PaginatedResponse,
   ProviderModels,
+  RecentTracesResponse,
   SpeedResponse,
   StatsResponse,
   TraceDetail,
@@ -44,6 +45,14 @@ export async function fetchStats(
   signal?: AbortSignal
 ): Promise<StatsResponse | null> {
   const res = await fetch(`${BASE}/stats${qs(params)}`, { signal });
+  if (!res.ok) return null;
+  return res.json();
+}
+
+export async function fetchRecentTraces(
+  signal?: AbortSignal
+): Promise<RecentTracesResponse | null> {
+  const res = await fetch(`${BASE}/recent`, { cache: "no-store", signal });
   if (!res.ok) return null;
   return res.json();
 }

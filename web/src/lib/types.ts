@@ -279,6 +279,14 @@ export interface ClaudeCodeInfo {
   status: ClaudeCodeStatus | null;
   statusline: ClaudeCodeStatusline | null;
   token_buckets?: ClaudeCodeTokenBucket[];
+  previous_week?: ClaudeCodePreviousWeek | null;
+}
+
+/** The last finished 7-day window: its final reading and the tokens recorded up to then. */
+export interface ClaudeCodePreviousWeek {
+  resets_at: string;
+  utilization: number;
+  tokens: number;
 }
 
 export interface RestCacheSetting {
@@ -303,6 +311,14 @@ export interface CacheSettings {
   rest_unkeyed_headers?: string[];
   rest_rules: string[];
   brave: { cached: boolean; reason: string };
+}
+
+/** Traces in the last 1, 5, 15 and 60 minutes */
+export interface RecentTracesResponse {
+  m1: number;
+  m5: number;
+  m15: number;
+  m60: number;
 }
 
 export interface CacheUsage {

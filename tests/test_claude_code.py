@@ -1009,6 +1009,51 @@ async def test_statusline_rejects_stale_and_prunes_expired(env):  # noqa: ARG001
 
 
 @pytest.mark.asyncio
+async def test_statusline_saves_the_finished_weeks_final_reading(env, monkeypatch):
+    now = datetime.now(UTC)
+    week1 = int((now + timedelta(hours=1)).timestamp())
+    week2 = week1 + 7 * 86400
+    week3 = week2 + 7 * 86400
+    transport = httpx.ASGITransport(app=app_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def post(pct, resets_at):
+            return await client.post(
+                "/claude-code/statusline",
+                json={"rate_limits": {"seven_day": {"used_percentage": pct, "resets_at": resets_at}}},
+            )
+
+        await post(40, week1)
+        await post(63, week1)
+        await post(64, week1 + 5)  # the same window, its reset time a few seconds off
+        assert cc.PREVIOUS_WEEK_KEY not in env.store
+
+        # If saving the finished week fails, nothing moves on, so the next post can try again.
+        save = cc.set_setting
+
+        async def failing(key, value):
+            if key == cc.PREVIOUS_WEEK_KEY:
+                raise RuntimeError("database down")
+            await save(key, value)
+
+        monkeypatch.setattr(cc, "set_setting", failing)
+        assert (await post(0, week2)).status_code == 503
+        assert cc._statusline["windows"]["seven_day"]["utilization"] == 0.64
+        monkeypatch.setattr(cc, "set_setting", save)
+
+        assert (await post(0, week2)).json()["recorded"] is True
+        saved = json.loads(env.store[cc.PREVIOUS_WEEK_KEY])
+        assert saved["utilization"] == 0.64
+        assert datetime.fromisoformat(saved["resets_at"]).timestamp() == week1 + 5
+        assert saved["seen_at"]
+
+        # A week that ended below 2% says too little: the earlier one is kept.
+        await post(1, week2)
+        await post(0, week3)
+        assert json.loads(env.store[cc.PREVIOUS_WEEK_KEY]) == saved
+
+
+@pytest.mark.asyncio
 async def test_statusline_sanitizes_bug_52326_and_rejects_bad_input(env):  # noqa: ARG001
     now = datetime.now(UTC)
     future_epoch = int((now + timedelta(hours=3)).timestamp())

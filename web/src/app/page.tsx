@@ -2,10 +2,16 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { fetchStats, fetchCacheHitStats, fetchFailures } from "@/lib/api";
+import {
+  fetchStats,
+  fetchCacheHitStats,
+  fetchFailures,
+  fetchRecentTraces,
+} from "@/lib/api";
 import type {
   ApiFailuresResponse,
   ModelGroupBy,
+  RecentTracesResponse,
   StatsResponse,
   CacheHitStatsResponse,
 } from "@/lib/types";
@@ -25,6 +31,15 @@ import { type TimeRangeValue, timeRangeToSince } from "@/lib/constants";
 
 const NONE = <span className="text-zinc-400">—</span>;
 
+const AUTO_REFRESH_MS = 60_000;
+
+const RECENT_WINDOWS = [
+  ["m1", "Traces, last 1 min"],
+  ["m5", "Traces, last 5 mins"],
+  ["m15", "Traces, last 15 mins"],
+  ["m60", "Traces, last 1 hour"],
+] as const;
+
 type TokenField = "tok_in" | "tok_out" | "tok_total";
 
 export default function DashboardPage() {
@@ -39,10 +54,47 @@ export default function DashboardPage() {
     null
   );
   const [failures, setFailures] = useState<ApiFailuresResponse | null>(null);
+  const [recent, setRecent] = useState<RecentTracesResponse | null>(null);
+
+  // Bumped by the Refresh button and the auto-refresh; every fetch below depends on it.
+  const [refreshKey, setRefreshKey] = useState(0);
+  // Fetches in flight, aborted ones included until they settle.
+  const [pending, setPending] = useState(0);
+  const refreshing = pending > 0;
+
+  // Auto-refresh a minute after the last load finished, so a slow load is never
+  // cut short. If the tab is hidden by then, wait until it is shown again.
+  useEffect(() => {
+    if (refreshing) return;
+    const refresh = () => {
+      if (!document.hidden) setRefreshKey((k) => k + 1);
+    };
+    const timer = setTimeout(() => {
+      document.addEventListener("visibilitychange", refresh);
+      refresh();
+    }, AUTO_REFRESH_MS);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [refreshing]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setPending((n) => n + 1);
+    fetchRecentTraces(controller.signal)
+      .then(setRecent)
+      .catch((err) => {
+        if (err.name !== "AbortError") console.error(err);
+      })
+      .finally(() => setPending((n) => n - 1));
+    return () => controller.abort();
+  }, [refreshKey]);
 
   useEffect(() => {
     const controller = new AbortController();
     const since = timeRangeToSince(timeRange);
+    setPending((n) => n + 1);
     fetchStats(
       {
         since,
@@ -55,31 +107,36 @@ export default function DashboardPage() {
       .then(setStats)
       .catch((err) => {
         if (err.name !== "AbortError") console.error(err);
-      });
+      })
+      .finally(() => setPending((n) => n - 1));
     return () => controller.abort();
-  }, [timeRange, statsGroupBy, statsOkOnly, statsByEffort]);
+  }, [timeRange, statsGroupBy, statsOkOnly, statsByEffort, refreshKey]);
 
   useEffect(() => {
     const controller = new AbortController();
     const since = timeRangeToSince(timeRange);
+    setPending((n) => n + 1);
     fetchCacheHitStats({ since, group_by: cacheGroupBy }, controller.signal)
       .then(setCacheStats)
       .catch((err) => {
         if (err.name !== "AbortError") console.error(err);
-      });
+      })
+      .finally(() => setPending((n) => n - 1));
     return () => controller.abort();
-  }, [timeRange, cacheGroupBy]);
+  }, [timeRange, cacheGroupBy, refreshKey]);
 
   useEffect(() => {
     const controller = new AbortController();
     const since = timeRangeToSince(timeRange);
+    setPending((n) => n + 1);
     fetchFailures({ since }, controller.signal)
       .then(setFailures)
       .catch((err) => {
         if (err.name !== "AbortError") console.error(err);
-      });
+      })
+      .finally(() => setPending((n) => n - 1));
     return () => controller.abort();
-  }, [timeRange]);
+  }, [timeRange, refreshKey]);
 
   const totals = stats?.totals;
   const byProvider = stats?.by_provider ?? [];
@@ -139,7 +196,29 @@ export default function DashboardPage() {
     <div>
       <div className="flex items-center justify-between mb-6">
         <h1 className="text-xl font-semibold">Dashboard</h1>
-        <TimeRangeSelect value={timeRange} onChange={setTimeRange} />
+        <div className="flex items-center gap-3">
+          <TimeRangeSelect value={timeRange} onChange={setTimeRange} />
+          <button
+            type="button"
+            onClick={() => setRefreshKey((k) => k + 1)}
+            disabled={refreshing}
+            className="px-3 py-1 text-xs border rounded hover:bg-zinc-100 disabled:opacity-40"
+          >
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+      </div>
+
+      {/* Recent activity: fixed windows, independent of the time range */}
+      <div className="grid grid-cols-4 gap-4 mb-4">
+        {RECENT_WINDOWS.map(([field, title]) => (
+          <div key={field} className="border rounded-lg p-4">
+            <div className="text-xs text-zinc-500 mb-1">{title}</div>
+            <div className="text-2xl font-semibold">
+              {recent ? recent[field].toLocaleString() : "—"}
+            </div>
+          </div>
+        ))}
       </div>
 
       {/* Summary cards */}

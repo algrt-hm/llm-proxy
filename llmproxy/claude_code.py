@@ -75,6 +75,11 @@ PROVIDER = "anthropic"
 TOKEN_KEY = "claude_code.oauth_token"
 STATUS_KEY = "claude_code.status"
 STATUSLINE_KEY = "claude_code.statusline"
+# The last seven_day reading before the window reset: {resets_at, utilization, seen_at}.
+PREVIOUS_WEEK_KEY = "claude_code.previous_week"
+# Readings are whole percents, so below 2% they say too little about tokens per 1%
+# (same threshold as the dashboard: MIN_CALIBRATION_UTILIZATION in web/src/lib/claude-code.ts).
+_MIN_CALIBRATION_UTILIZATION = 0.02
 _WINDOW_KEY_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _MAX_STATUSLINE_WINDOWS = 16
 _MAX_STATUSLINE_BODY_BYTES = 64 * 1024
@@ -841,6 +846,21 @@ def _prune_statusline_windows(raw_windows: Any, now: datetime) -> dict[str, dict
     return {name: w for name, w in raw_windows.items() if isinstance(w, dict) and not _is_expired(w, now)}
 
 
+def _finished_week(incoming: dict[str, Any] | None, existing: Any) -> dict[str, Any] | None:
+    """``existing`` as the finished week's final reading, if ``incoming`` starts a new seven_day window."""
+    if not incoming or not isinstance(existing, dict):
+        return None
+    new_reset = _parse_iso_utc(incoming.get("resets_at"))
+    old_reset = _parse_iso_utc(existing.get("resets_at"))
+    utilization = existing.get("utilization")
+    if new_reset is None or old_reset is None or utilization is None or utilization < _MIN_CALIBRATION_UTILIZATION:
+        return None
+    # Reset times can differ by seconds between readings of the same window.
+    if new_reset - old_reset < timedelta(hours=1):
+        return None
+    return {key: existing.get(key) for key in ("resets_at", "utilization", "seen_at")}
+
+
 async def _read_capped(request: Request, limit: int) -> bytes | None:
     """The request body, or None when it is larger than ``limit`` bytes."""
     declared = request.headers.get("content-length")
@@ -1000,6 +1020,10 @@ async def record_statusline(payload: dict[str, Any], *, now: str | None = None) 
         fresh = {name: w for name, w in windows.items() if not _is_expired(w, now_dt) and not _is_stale(w, merged_windows.get(name))}
         if not fresh:
             return False, "stale", dict(_statusline) or None
+        finished_week = _finished_week(fresh.get("seven_day"), (_statusline.get("windows") or {}).get("seven_day"))
+        if finished_week is not None:
+            # Saved first: if this fails the old reading stays in place and the next post tries again.
+            await asyncio.shield(set_setting(PREVIOUS_WEEK_KEY, json.dumps(finished_week)))
         merged_windows.update(fresh)
         if len(merged_windows) > _MAX_STATUSLINE_WINDOWS:
             newest = sorted(

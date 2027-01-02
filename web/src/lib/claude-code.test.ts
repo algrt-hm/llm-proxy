@@ -300,6 +300,39 @@ describe("computeTokenIntensity", () => {
     );
     assert.ok(uncal);
     assert.equal(uncal.tokPerPct, null);
-    assert.match(formatTokenIntensityLine(uncal), /calibrating intensity target/);
+    assert.match(formatTokenIntensityLine(uncal), / · target shown once 2% of the week is used \(now 1%\)$/);
+  });
+
+  it("uses the previous week's tokens per 1% until this week reaches 2%", () => {
+    const now = new Date("2026-12-22T00:00:00+00:00").getTime(); // 1 of 7 days elapsed, 8640 min left
+    const todayStart = new Date("2026-12-21T12:00:00+00:00").getTime();
+    const buckets: ClaudeCodeTokenBucket[] = [
+      { bucket_start: "2026-12-21T12:00:00+00:00", tok_in: 60_000, tok_out: 12_000 },
+    ];
+    const previous = { resets_at: "2026-12-21T00:00:00+00:00", utilization: 0.5, tokens: 5_000_000 };
+
+    const ti = computeTokenIntensity(buckets, sevenDayWin({ utilization: 0.01 }), now, todayStart, previous);
+    assert.ok(ti);
+    assert.equal(ti.tokPerPct, 100_000);
+    assert.equal(ti.calibratedFrom, previous);
+    // 99% left = 9.9M tok / 8640 min; even pace = 10M / 10080 min.
+    assert.ok(ti.targetTokPerMin && Math.abs(ti.targetTokPerMin - 1145.83) < 1);
+    assert.ok(ti.evenTokPerMin && Math.abs(ti.evenTokPerMin - 992.06) < 1);
+    const line = formatTokenIntensityLine(ti);
+    assert.match(line, /estimated from the week to 21 Dec$/);
+    assert.doesNotMatch(line, /target shown once/);
+
+    // Straight after the reset: 0% used and no tokens yet.
+    const fresh = computeTokenIntensity([buckets[0]], sevenDayWin({ utilization: 0 }), now, now, previous);
+    assert.equal(fresh?.tokPerPct, 100_000);
+
+    // From 2% this week's own figures take over.
+    const own = computeTokenIntensity(buckets, sevenDayWin({ utilization: 0.02 }), now, todayStart, previous);
+    assert.equal(own?.tokPerPct, 36_000);
+    assert.equal(own?.calibratedFrom, null);
+
+    // A previous week with no recorded tokens can't calibrate anything.
+    const empty = computeTokenIntensity(buckets, sevenDayWin({ utilization: 0.01 }), now, todayStart, { ...previous, tokens: 0 });
+    assert.equal(empty?.tokPerPct, null);
   });
 });
