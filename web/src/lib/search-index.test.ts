@@ -101,15 +101,16 @@ describe("SearchIndex", () => {
       trace(2, "fox", { provider: "gemini", model: "gemini-3" }),
       trace(3, "fox", { status_code: 500 }),
       trace(4, "fox", { status_code: null }),
-      trace(5, "fox", { model: "text-embedding-3-small" })
+      trace(5, "fox", { model: "text-embedding-3-small" }),
+      trace(6, "fox", { provider: "local", model: "qwen3-embed-4b" })
     );
     const sorted = (filters: object) => ids(index, "fox", filters).sort();
     assert.deepEqual(sorted({ provider: "gemini" }), [2]);
     assert.deepEqual(sorted({ model: "gpt-5-nano" }), [1, 3, 4]);
-    assert.deepEqual(sorted({ status: "ok" }), [1, 2, 5]);
+    assert.deepEqual(sorted({ status: "ok" }), [1, 2, 5, 6]);
     assert.deepEqual(sorted({ status: "error" }), [3, 4]);
     assert.deepEqual(sorted({ excludeEmbeddings: true }), [1, 2, 3, 4]);
-    assert.deepEqual(sorted({ since: new Date(Date.UTC(2026, 0, 4)) }), [4, 5]);
+    assert.deepEqual(sorted({ since: new Date(Date.UTC(2026, 0, 4)) }), [4, 5, 6]);
     assert.deepEqual(sorted({ until: new Date(Date.UTC(2026, 0, 2)) }), [1, 2]);
   });
   it("pages through the matches, newest first among equals, and marks them in the snippet", () => {

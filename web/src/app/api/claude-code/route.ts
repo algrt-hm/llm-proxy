@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import pool from "@/lib/db";
+import type { ClaudeCodePreviousWeek } from "@/lib/types";
 
 // Settings shared with the proxy (llmproxy/claude_code.py): the dashboard
 // writes the token, the proxy writes its status after every Claude Code run,
@@ -7,6 +8,7 @@ import pool from "@/lib/db";
 const TOKEN_KEY = "claude_code.oauth_token";
 const STATUS_KEY = "claude_code.status";
 const STATUSLINE_KEY = "claude_code.statusline";
+const PREVIOUS_WEEK_KEY = "claude_code.previous_week";
 const MAX_TOKEN_LENGTH = 1000;
 
 export const dynamic = "force-dynamic";
@@ -39,16 +41,34 @@ function parseJson(raw: unknown): unknown {
   }
 }
 
+/** The finished week's final reading with the tokens recorded up to it, or null. */
+async function previousWeek(raw: unknown): Promise<ClaudeCodePreviousWeek | null> {
+  const saved = parseJson(raw) as { resets_at?: unknown; utilization?: unknown; seen_at?: unknown } | null;
+  if (typeof saved?.resets_at !== "string" || typeof saved.utilization !== "number" || typeof saved.seen_at !== "string") {
+    return null;
+  }
+  const { rows } = await pool.query(
+    `SELECT COALESCE(SUM(tok_in + tok_out), 0)::bigint AS tokens
+     FROM claude_code_token_usage
+     WHERE bucket_start >= $1::timestamptz - interval '7 days'
+       AND bucket_start < $1::timestamptz
+       AND bucket_start <= $2::timestamptz`,
+    [saved.resets_at, saved.seen_at]
+  );
+  return { resets_at: saved.resets_at, utilization: saved.utilization, tokens: Number(rows[0].tokens) };
+}
+
 async function info(): Promise<NextResponse> {
   const { rows } = await pool.query(
     "SELECT key, value, updated_at FROM settings WHERE key = ANY($1)",
-    [[TOKEN_KEY, STATUS_KEY, STATUSLINE_KEY]]
+    [[TOKEN_KEY, STATUS_KEY, STATUSLINE_KEY, PREVIOUS_WEEK_KEY]]
   );
   const token = rows.find((r) => r.key === TOKEN_KEY);
   const status = parseJson(rows.find((r) => r.key === STATUS_KEY)?.value);
   const statusline = parseJson(rows.find((r) => r.key === STATUSLINE_KEY)?.value);
   const value = typeof token?.value === "string" ? token.value.trim() : "";
 
+  let previous: ClaudeCodePreviousWeek | null = null;
   let tokenBuckets: { bucket_start: string; tok_in: number; tok_out: number }[] = [];
   try {
     const bucketRes = await pool.query(
@@ -65,6 +85,7 @@ async function info(): Promise<NextResponse> {
       tok_in: Number(r.tok_in) || 0,
       tok_out: Number(r.tok_out) || 0,
     }));
+    previous = await previousWeek(rows.find((r) => r.key === PREVIOUS_WEEK_KEY)?.value);
   } catch (err) {
     // Table is created by the proxy at startup; keep serving the rest of the page until then.
     if ((err as { code?: string } | null)?.code !== "42P01") throw err;
@@ -77,6 +98,7 @@ async function info(): Promise<NextResponse> {
     status,
     statusline,
     token_buckets: tokenBuckets,
+    previous_week: previous,
   });
 }
 

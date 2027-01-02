@@ -18,7 +18,8 @@ import {
   type MergedWindow,
   type PaceStatus,
 } from "@/lib/claude-code";
-import type { ClaudeCodeInfo, ClaudeCodeStatus, ClaudeCodeStatusline, ClaudeCodeTokenBucket } from "@/lib/types";
+import { explainUsage } from "@/lib/claude-code-explain";
+import type { ClaudeCodeInfo, ClaudeCodePreviousWeek, ClaudeCodeStatus, ClaudeCodeStatusline, ClaudeCodeTokenBucket } from "@/lib/types";
 import { formatAge, formatDate } from "@/lib/utils";
 import StatusBadge from "@/components/StatusBadge";
 
@@ -105,15 +106,23 @@ function WindowCard({
   w,
   now,
   tokenBuckets,
+  previousWeek,
 }: {
   w: MergedWindow;
   now: number;
   tokenBuckets: ClaudeCodeTokenBucket[];
+  previousWeek: ClaudeCodePreviousWeek | null;
 }) {
   // The window has started again since this reading, so its figure is out of date.
   const reset = w.resets_at !== null && timestampMs(w.resets_at) <= now;
   const pace = reset ? null : computeWindowPace(w, now);
-  const intensity = !reset && w.name === "seven_day" ? computeTokenIntensity(tokenBuckets, w, now) : null;
+  const intensity =
+    !reset && w.name === "seven_day"
+      ? computeTokenIntensity(tokenBuckets, w, now, undefined, previousWeek)
+      : null;
+  const calibration = intensity?.calibratedFrom
+    ? { tokens: intensity.calibratedFrom.tokens, period: "the previous week" }
+    : { tokens: intensity?.tokensInWindow ?? 0, period: "this window" };
   const usageTone = windowTone(w.status, w.utilization);
   const showBar = !reset && w.utilization !== null;
   const fillPct = showBar ? Math.min(100, Math.max(0, w.utilization! * 100)) : 0;
@@ -177,7 +186,7 @@ function WindowCard({
           className="mt-1.5 text-xs text-zinc-600"
           title={
             intensity.tokPerPct !== null
-              ? `Claude Code hook fresh tokens (input + cache write + output) since local midnight. Calibrated from ${formatCompactTok(intensity.tokensInWindow)} tokens in this window (~${formatCompactTok(intensity.tokPerPct)} tok per 1%).`
+              ? `Claude Code hook fresh tokens (input + cache write + output) since local midnight. Calibrated from ${formatCompactTok(calibration.tokens)} tokens in ${calibration.period} (~${formatCompactTok(intensity.tokPerPct)} tok per 1%).`
               : "Claude Code hook fresh tokens (input + cache write + output) since local midnight."
           }
         >
@@ -188,14 +197,55 @@ function WindowCard({
   );
 }
 
+/** The card's figures in plain English; recomputed with them on every refresh. */
+function UsageExplained({
+  windows,
+  tokenBuckets,
+  previousWeek,
+  now,
+}: {
+  windows: MergedWindow[];
+  tokenBuckets: ClaudeCodeTokenBucket[];
+  previousWeek: ClaudeCodePreviousWeek | null;
+  now: number;
+}) {
+  const week = windows.find((w) => w.name === "seven_day" && timestampMs(w.resets_at) > now) ?? null;
+  const explanation = explainUsage(
+    windows,
+    computeTokenIntensity(tokenBuckets, week, now, undefined, previousWeek),
+    now
+  );
+  if (!explanation) return null;
+  return (
+    <div className="mt-3 pt-3 border-t border-zinc-100 text-sm text-zinc-600">
+      <h3 className="text-sm font-medium text-zinc-500 mb-2">What this means</h3>
+      {explanation.summary && <p className="text-zinc-800">{explanation.summary}</p>}
+      {explanation.sections.map((section) => (
+        <div key={section.title} className="mt-3">
+          <h4 className="font-medium text-zinc-800 mb-1">{section.title}</h4>
+          <ul className="list-disc pl-5 space-y-1">
+            {section.items.map((item) => (
+              <li key={item.term}>
+                <span className="font-medium text-zinc-800">{item.term}:</span> {item.text}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function SubscriptionUsage({
   status,
   statusline,
   tokenBuckets,
+  previousWeek,
 }: {
   status: ClaudeCodeStatus | null;
   statusline: ClaudeCodeStatusline | null;
   tokenBuckets: ClaudeCodeTokenBucket[];
+  previousWeek: ClaudeCodePreviousWeek | null;
 }) {
   const now = Date.now();
   const windows = mergeUsageWindows(status, statusline);
@@ -218,7 +268,7 @@ function SubscriptionUsage({
       {windows.length > 0 ? (
         <div className="divide-y divide-zinc-100">
           {windows.map((w) => (
-            <WindowCard key={w.name} w={w} now={now} tokenBuckets={tokenBuckets} />
+            <WindowCard key={w.name} w={w} now={now} tokenBuckets={tokenBuckets} previousWeek={previousWeek} />
           ))}
         </div>
       ) : limit && !overallRejected ? (
@@ -251,11 +301,9 @@ function SubscriptionUsage({
             live 5-hour and 7-day usage from interactive sessions.
           </div>
         )}
-        <div>
-          The vertical bar marker shows even pro-rata pace at the current time. Token intensity uses Claude Code hook
-          fresh tokens (non-cached input + cache writes + output) averaged over wall-clock minutes since local midnight.
-        </div>
       </div>
+
+      <UsageExplained windows={windows} tokenBuckets={tokenBuckets} previousWeek={previousWeek} now={now} />
     </div>
   );
 }
@@ -378,7 +426,12 @@ export default function ClaudeCodePage() {
         {data === null ? (
           <p className="text-sm text-zinc-400">Loading…</p>
         ) : (
-          <SubscriptionUsage status={data.status} statusline={data.statusline} tokenBuckets={data.token_buckets ?? []} />
+          <SubscriptionUsage
+            status={data.status}
+            statusline={data.statusline}
+            tokenBuckets={data.token_buckets ?? []}
+            previousWeek={data.previous_week ?? null}
+          />
         )}
       </section>
 
