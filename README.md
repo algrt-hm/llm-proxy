@@ -255,13 +255,14 @@ the latter, set `MOONSHOT_BASE_URL=https://api.moonshot.cn/v1`.
 
 ```bash
 LOCAL_BASE_URL=http://gpu-box:8080/v1
-LOCAL_MODELS=glm-5.3-flash,kev-4b
+LOCAL_MODELS=glm-5.3-flash,kev-4b,qwen3-embed-4b
 ```
 
 - **Only the models in `LOCAL_MODELS`** (comma-separated, exact names) can be requested or are listed; any other gets a 404 without reaching the server. This is because llama-swap loads a model when it is first requested, and may unload another to make room.
 - **No key needed.** Set `LOCAL_API_KEY` (and `LOCAL_AUTH_HEADER` etc.) only if the server asks for one. Without both variables above, `local/` requests get a 503.
 - **Chat and embeddings** are passed through unchanged, so streaming, tools and `reasoning_effort` work if the server supports them.
 - **Aliases:** llama-swap's work too, listed with the model they stand for in `resolves_to` (`local/glm-5.3-flash` → `local/llm_glm-5.3-flash-pp`). That model needs its own entry in `LOCAL_MODELS` to be requested by its full name.
+- **Embedding models** such as `qwen3-embed-4b` answer on `POST /v1/embeddings`, and are cached like any other embeddings.
 - **Decision models** such as `kev-4b` answer on `POST /v1/systemone` instead of chat (see below).
 - The trace viewer shows its cost as $0.
 

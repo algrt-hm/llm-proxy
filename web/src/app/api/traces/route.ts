@@ -41,7 +41,7 @@ export async function GET(request: NextRequest) {
     conditions.push("(status_code IS NULL OR status_code >= 400)");
   }
   if (searchParams.get("exclude_embeddings") === "1") {
-    conditions.push("model NOT LIKE '%embedding%'");
+    conditions.push("model NOT ILIKE '%embed%'");
   }
   if (since) {
     conditions.push(`created_at >= $${idx++}`);

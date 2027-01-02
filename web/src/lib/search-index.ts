@@ -178,7 +178,7 @@ export class SearchIndex {
     if (filters.model) where("i.model = ?", filters.model);
     if (filters.status === "ok") where("i.status_code >= 200 AND i.status_code < 300");
     if (filters.status === "error") where("(i.status_code IS NULL OR i.status_code >= 400)");
-    if (filters.excludeEmbeddings) where("i.model NOT LIKE '%embedding%'");
+    if (filters.excludeEmbeddings) where("i.model NOT LIKE '%embed%'");
     if (filters.since) where("i.created_at >= ?", filters.since.getTime());
     if (filters.until) where("i.created_at <= ?", filters.until.getTime());
     const from = `FROM trace_text JOIN indexed i ON i.id = trace_text.rowid WHERE ${conditions.join(" AND ")}`;
