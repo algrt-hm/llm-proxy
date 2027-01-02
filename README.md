@@ -292,6 +292,7 @@ curl http://localhost:6969/v1/systemone -H 'Content-Type: application/json' -d '
 - **Question types:** `choice` (named options), `score` (`criteria` is a list of levels, lowest first) and `noul` (the probability of yes).
 - The request and response are passed through unchanged, in the format of TypeSafe's System One API as [llama-server implements it](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
 - Only `local/` models in `LOCAL_MODELS` are served; any other provider gets a 400.
+- `output_tokens` is always 0, so the trace viewer shows "—" under Tok Out.
 - Answers are cached like chat responses (`cache: false` to bypass). There is no streaming, and `Idempotency-Key` is ignored.
 
 ## Provider balances

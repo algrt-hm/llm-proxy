@@ -67,7 +67,9 @@ export async function GET(request: NextRequest) {
     ${num("{usage,prompt_tokens_details,cache_write_tokens}")} AS u_cached_out,
     -- What the provider says it charged: OpenRouter's usage.cost, Perplexity's
     -- usage.cost.total_cost (request fee included).
-    COALESCE(${num("{usage,cost}")}, ${num("{usage,cost,total_cost}")}) AS cost_reported
+    COALESCE(${num("{usage,cost}")}, ${num("{usage,cost,total_cost}")}) AS cost_reported,
+    -- A decision model's answer (/v1/systemone): probabilities, never any text.
+    COALESCE(provider = 'local' AND jsonb_typeof(r -> 'answers') = 'object', false) AS decision
     FROM traces,
     ${parseJsonbLateral("response_json")}${requestLateral}
     ${where}
@@ -98,7 +100,8 @@ export async function GET(request: NextRequest) {
       } AS model_out,
       raw.u_in, raw.u_out, raw.u_total,
       raw.u_cached_in, raw.u_cached_out,
-      raw.cost_reported
+      raw.cost_reported,
+      raw.decision
     FROM raw
     LEFT JOIN in_to_out m ON m.provider = raw.provider AND m.model = raw.model
   )`;
@@ -115,7 +118,8 @@ export async function GET(request: NextRequest) {
     COALESCE(SUM(u_cached_in), 0) AS tok_cached_in,
     COALESCE(SUM(u_cached_out), 0) AS tok_cached_out,
     SUM(cost_reported) AS cost_reported,
-    COUNT(cost_reported) AS cost_reported_n
+    COUNT(cost_reported) AS cost_reported_n,
+    BOOL_OR(decision) AND COALESCE(SUM(u_out), 0) = 0 AS decision_only
   `;
 
   const rowWhere = okOnly ? "WHERE status_code >= 200 AND status_code < 300" : "";
@@ -199,6 +203,7 @@ export async function GET(request: NextRequest) {
       tok_think: Number(r.tok_think),
       tok_cached_in: Number(r.tok_cached_in),
       tok_cached_out: Number(r.tok_cached_out),
+      decision_only: r.decision_only === true,
     };
     if (row.provider === "brave") {
       const endpoint = groupBy === "model_out" ? row.model_out : row.model;

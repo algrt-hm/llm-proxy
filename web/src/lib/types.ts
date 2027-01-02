@@ -61,6 +61,8 @@ export interface ProviderModelStat {
   tok_cached_in: number;
   /** Prompt tokens written to the provider's cache (usage.prompt_tokens_details.cache_write_tokens) */
   tok_cached_out: number;
+  /** A decision model (/v1/systemone): it answers with probabilities, so there are no output tokens to count */
+  decision_only: boolean;
   /** USD: as charged (OpenRouter/Perplexity usage.cost), estimated from models.dev rates, or Brave's per-call price; null when unpriced */
   cost: number | null;
   cost_source: "reported" | "partial" | "estimated" | "per_call" | "free" | null;

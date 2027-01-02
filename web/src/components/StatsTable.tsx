@@ -125,8 +125,15 @@ export default function StatsTable({
                 <td className="py-2 pr-3 text-right">
                   {formatTokens(s.tok_in)}
                 </td>
-                <td className="py-2 pr-3 text-right">
-                  {formatTokens(s.tok_out)}
+                <td
+                  className="py-2 pr-3 text-right"
+                  title={
+                    s.decision_only
+                      ? "Decision model: answers with probabilities, generates no text"
+                      : undefined
+                  }
+                >
+                  {s.decision_only ? NONE : formatTokens(s.tok_out)}
                 </td>
                 <td className="py-2 pr-3 text-right">
                   {formatTokens(s.tok_total)}
